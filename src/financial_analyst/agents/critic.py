@@ -23,7 +23,7 @@ _CENT = Decimal("0.01")
 _NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])(-?\d[\d,]*(?:\.\d+)?)(%?)")
 _ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 _TABLE_SEP_RE = re.compile(r"^\|\s*[-:]+(?:\s*\|\s*[-:]+)*\s*\|?$")
-_TABLE_LAST_COL_RE = re.compile(r"^-?\d+(?:\.\d+)?%?$")
+_TABLE_LAST_COL_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _DISCLOSURE_WORDS = (
     "incomplete",
     "unreconciled",

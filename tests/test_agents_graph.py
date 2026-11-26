@@ -531,38 +531,42 @@ def test_run_analysis_positional_six_arg_signature(monkeypatch: pytest.MonkeyPat
 
 
 def test_critic_flags_non_numeric_table_last_column_and_triggers_revision() -> None:
-    """Critic rejects markdown tables whose last column has non-numeric prose and revises."""
+    """Critic rejects markdown tables whose last column has non-numeric prose or '%' and revises."""
     snapshot = build_demo_snapshot()
-    bad_table_pass_1 = (
-        "As of 2026-11-25, portfolio total is 45000.00 EUR.\n\n"
-        "| Holding | Value |\n"
-        "| --- | --- |\n"
-        "| VWCE | EUR 18000.00 hold |"
-    )
-    clean_table_pass_2 = (
-        "As of 2026-11-25, portfolio total is 45000.00 EUR.\n\n"
-        "| Holding | Value (EUR) |\n"
-        "| --- | --- |\n"
-        "| VWCE | 18000.00 |"
-    )
-    fake_llm = FakeLLM([bad_table_pass_1, clean_table_pass_2])
-    router = LLMRouter(settings=Settings(provider="fake", max_revisions=1), fake_llm=fake_llm)
+    for bad_cell, clean_header, clean_cell in (
+        ("EUR 18000.00 hold", "Value (EUR)", "18000.00"),
+        ("40.00%", "Weight (%)", "40.00"),
+    ):
+        bad_table_pass_1 = (
+            "As of 2026-11-25, portfolio total is 45000.00 EUR.\n\n"
+            "| Holding | Value |\n"
+            "| --- | --- |\n"
+            f"| VWCE | {bad_cell} |"
+        )
+        clean_table_pass_2 = (
+            "As of 2026-11-25, portfolio total is 45000.00 EUR.\n\n"
+            f"| Holding | {clean_header} |\n"
+            "| --- | --- |\n"
+            f"| VWCE | {clean_cell} |"
+        )
+        fake_llm = FakeLLM([bad_table_pass_1, clean_table_pass_2])
+        router = LLMRouter(settings=Settings(provider="fake", max_revisions=1), fake_llm=fake_llm)
 
-    resp = run_analysis(
-        snapshot=snapshot,
-        question="What is my net worth?",
-        mode="ask",
-        llm_router=router,
-        market_tool=_mock_market_tool(),
-        web_tool=_mock_web_tool(),
-    )
+        resp = run_analysis(
+            snapshot=snapshot,
+            question="What is my net worth?",
+            mode="ask",
+            llm_router=router,
+            market_tool=_mock_market_tool(),
+            web_tool=_mock_web_tool(),
+        )
 
-    assert len(fake_llm.calls) == 2
-    assert "EUR 18000.00 hold" not in resp.answer
-    critic_traces = [t for t in resp.trace if t.tool_id == "critic_review"]
-    assert len(critic_traces) == 1
-    assert critic_traces[0].summary is not None
-    assert "revisions=1" in critic_traces[0].summary
+        assert len(fake_llm.calls) == 2
+        assert bad_cell not in resp.answer
+        critic_traces = [t for t in resp.trace if t.tool_id == "critic_review"]
+        assert len(critic_traces) == 1
+        assert critic_traces[0].summary is not None
+        assert "revisions=1" in critic_traces[0].summary
 
 
 def test_market_macro_sanitizes_spoofed_untrusted_markers_and_wraps_title() -> None:
