@@ -1,44 +1,27 @@
-from phi.agent import Agent, RunResponse
-from phi.model.google import Gemini
-from phi.tools.yfinance import YFinanceTools
-from phi.tools.duckduckgo import DuckDuckGo
-import os 
-from dotenv import load_dotenv
-load_dotenv()
+"""Backwards-compatible CLI wrapper around the ``financial_analyst`` package."""
+
+from __future__ import annotations
+
+import sys
+from collections.abc import Sequence
+
+from financial_analyst.cli import main as analyst_main
+
+_SUBCOMMANDS = frozenset({"ask", "audit", "serve", "-h", "--help"})
 
 
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run ``financial_analyst`` CLI, defaulting bare invocations to a demo portfolio audit."""
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if not raw_args:
+        return analyst_main(["audit"])
+    if raw_args[0] in _SUBCOMMANDS:
+        return analyst_main(raw_args)
+    return analyst_main(["ask", *raw_args])
 
-## web search agent
-web_search_agent=Agent(
-    name="Web Search Agent",
-    role="Search the web for the information",
-    model=Gemini(id="gemini-2.0-flash-exp"),
-    tools=[DuckDuckGo()],
-    instructions=["Alway include sources"],
-    show_tools_calls=True,
-    markdown=True,
 
-)
+if __name__ == "__main__":
+    raise SystemExit(main())
 
-## Financial agent
-finance_agent=Agent(
-    name="Finance AI Agent",
-    model=Gemini(id="gemini-2.0-flash-exp"),
-    tools=[
-        YFinanceTools(stock_price=True, analyst_recommendations=True, stock_fundamentals=True,
-                      company_news=True),
-    ],
-    instructions=["Use tables to display the data"],
-    show_tool_calls=True,
-    markdown=True,
 
-)
-
-multi_ai_agent=Agent(
-    team=[web_search_agent,finance_agent],
-    model=Gemini(id="gemini-2.0-flash-exp"),
-    instructions=["Always include sources", "Use tables to display the data  "],
-    show_tool_calls=True,
-    markdown=True,
-)
-multi_ai_agent.print_response("Summarize analyst recommendations and share the latest news for APPLE", stream=True)
+__all__ = ["main"]
