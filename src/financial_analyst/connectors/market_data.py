@@ -12,7 +12,7 @@ from typing import Any
 import yfinance as yf
 
 from financial_analyst.connectors._cache import TTLCache
-from financial_analyst.schemas.portfolio import PricePoint
+from financial_analyst.schemas.portfolio import FxRate, PricePoint
 
 logger = logging.getLogger(__name__)
 
@@ -128,11 +128,16 @@ class MarketDataTool:
             ttl_seconds=cache_ttl_seconds,
             clock=clock,
         )
+        self._fx_cache: TTLCache[Decimal] = TTLCache(
+            ttl_seconds=cache_ttl_seconds,
+            clock=clock,
+        )
 
     def clear_cache(self) -> None:
-        """Clear all cached quotes and historical series."""
+        """Clear all cached quotes, historical series, and FX rates."""
         self._quote_cache.clear()
         self._history_cache.clear()
+        self._fx_cache.clear()
 
     def fetch_quote_and_fundamentals(self, symbol: str) -> dict[str, Any]:
         """Fetch latest quote and valuation fundamentals for ``symbol`` with graceful fallback."""
@@ -195,20 +200,127 @@ class MarketDataTool:
                 "error": str(exc) or type(exc).__name__,
             }
 
-    def fetch_history(self, symbol: str, period: str = "1y") -> list[PricePoint]:
-        """Fetch daily closing prices as ``PricePoint`` entries, returning ``[]`` on failure."""
+    def _resolve_fx_to_eur(self, currency: str) -> Decimal | None:
+        """Resolve a 1-unit ``currency`` -> EUR multiplier via Yahoo Finance FX pairs."""
+        ccy = currency.strip().upper()
+        if ccy == "EUR":
+            return Decimal("1")
+
+        cached = self._fx_cache.get(ccy)
+        if cached is not None:
+            return cached
+
+        fx_symbol = f"{ccy}EUR=X"
+        try:
+            fx_ticker = yf.Ticker(fx_symbol)
+            rate_val = _finite_float(_read_fast_info(fx_ticker, "lastPrice"))
+            if rate_val is None:
+                raw_info = getattr(fx_ticker, "info", None)
+                if isinstance(raw_info, dict):
+                    rate_val = _finite_float(raw_info.get("regularMarketPrice")) or _finite_float(
+                        raw_info.get("previousClose")
+                    )
+            if rate_val is None:
+                fx_df = fx_ticker.history(period="5d", auto_adjust=True)
+                if fx_df is not None and not getattr(fx_df, "empty", True):
+                    col = "Close" if "Close" in fx_df.columns else "Adj Close"
+                    if col in fx_df.columns:
+                        for raw_item in reversed(list(fx_df[col])):
+                            candidate = _finite_float(raw_item)
+                            if candidate is not None and candidate > 0.0:
+                                rate_val = candidate
+                                break
+            if rate_val is None or rate_val <= 0.0:
+                return None
+            rate_dec = Decimal(f"{rate_val:.8f}")
+            if not rate_dec.is_finite() or rate_dec <= Decimal("0"):
+                return None
+            self._fx_cache.set(ccy, rate_dec)
+            return rate_dec
+        except Exception as exc:
+            logger.warning("yfinance FX lookup failed for %s: %s", fx_symbol, type(exc).__name__)
+            return None
+
+    def _resolve_history_fx_multiplier(
+        self,
+        ticker_obj: Any,
+        *,
+        currency: str | None,
+        fx_to_eur: Decimal | None,
+        fx_rates: dict[str, FxRate] | None,
+        auto_fx: bool,
+    ) -> Decimal | None:
+        """Determine the multiplier converting native historical closes into EUR."""
+        if fx_to_eur is not None:
+            if not fx_to_eur.is_finite() or fx_to_eur <= Decimal("0"):
+                return None
+            return fx_to_eur
+
+        raw_ccy: Any = currency
+        if raw_ccy is None:
+            raw_ccy = _read_fast_info(ticker_obj, "currency")
+        if raw_ccy is None:
+            raw_info = getattr(ticker_obj, "info", None)
+            if isinstance(raw_info, dict):
+                raw_ccy = raw_info.get("currency")
+
+        ccy = raw_ccy.strip().upper() if isinstance(raw_ccy, str) and raw_ccy.strip() else None
+        if ccy is None or ccy == "EUR":
+            return Decimal("1")
+
+        if fx_rates is not None:
+            matched = fx_rates.get(ccy)
+            if matched is not None:
+                return matched.eur
+
+        if auto_fx:
+            return self._resolve_fx_to_eur(ccy)
+
+        return None
+
+    def fetch_history(
+        self,
+        symbol: str,
+        period: str = "1y",
+        *,
+        currency: str | None = None,
+        fx_to_eur: Decimal | None = None,
+        fx_rates: dict[str, FxRate] | None = None,
+        auto_fx: bool = True,
+    ) -> list[PricePoint]:
+        """Fetch daily closing prices converted to canonical EUR, returning ``[]`` on failure."""
         clean_symbol = symbol.strip().upper()
         clean_period = period.strip() or "1y"
         if not clean_symbol:
             return []
 
-        cache_key = f"{clean_symbol}:{clean_period}"
+        if fx_to_eur is not None:
+            fx_tag = f"fixed:{fx_to_eur}"
+        elif fx_rates is not None:
+            rates_sig = ",".join(
+                f"{k.strip().upper()}={v.eur}" for k, v in sorted(fx_rates.items())
+            )
+            fx_tag = f"rates:{(currency or '').strip().upper()}:{rates_sig}:auto={int(auto_fx)}"
+        else:
+            fx_tag = f"ccy={(currency or '').strip().upper()}:auto={int(auto_fx)}"
+
+        cache_key = f"{clean_symbol}:{clean_period}:{fx_tag}"
         cached = self._history_cache.get(cache_key)
         if cached is not None:
             return list(cached)
 
         try:
             ticker_obj = yf.Ticker(clean_symbol)
+            fx_multiplier = self._resolve_history_fx_multiplier(
+                ticker_obj,
+                currency=currency,
+                fx_to_eur=fx_to_eur,
+                fx_rates=fx_rates,
+                auto_fx=auto_fx,
+            )
+            if fx_multiplier is None:
+                return []
+
             df = ticker_obj.history(period=clean_period, auto_adjust=True)
             if df is None or getattr(df, "empty", True):
                 return []
@@ -223,10 +335,11 @@ class MarketDataTool:
                 if val is None or val < 0.0:
                     continue
                 date_str = idx.date().isoformat() if hasattr(idx, "date") else str(idx)[:10]
+                eur_val = (Decimal(f"{val:.6f}") * fx_multiplier).quantize(Decimal("0.000001"))
                 points.append(
                     PricePoint(
                         date=date_str,
-                        value_eur=Decimal(f"{val:.6f}"),
+                        value_eur=eur_val,
                     )
                 )
 

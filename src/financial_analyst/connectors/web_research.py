@@ -17,6 +17,7 @@ from financial_analyst.connectors._cache import TTLCache
 logger = logging.getLogger(__name__)
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_FRAME_MARKER_RE = re.compile(r"\[/?\s*UNTRUSTED_EXTERNAL_TEXT\s*\]", re.IGNORECASE)
 _INJECTION_PATTERNS = re.compile(
     r"(?:"
     r"ignore\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+(?:instructions|prompts|rules|directives)"
@@ -51,9 +52,10 @@ def sanitize_untrusted_text(
     max_chars: int = 500,
     wrap: bool = True,
 ) -> str:
-    """Sanitize external text against control-char and prompt-injection payloads."""
+    """Sanitize external text against control-char, marker breakout, and injection payloads."""
     stripped = _strip_control_chars(text)
-    neutralized = _INJECTION_PATTERNS.sub(" [redacted-instruction] ", stripped)
+    without_markers = _FRAME_MARKER_RE.sub(" [redacted-marker] ", stripped)
+    neutralized = _INJECTION_PATTERNS.sub(" [redacted-instruction] ", without_markers)
     collapsed = " ".join(neutralized.split())
     if len(collapsed) > max_chars:
         collapsed = collapsed[: max(1, max_chars - 3)].rstrip() + "..."
