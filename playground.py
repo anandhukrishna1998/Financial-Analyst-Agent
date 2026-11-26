@@ -1,124 +1,810 @@
-import streamlit as st
-from phi.agent import Agent
-from phi.model.groq import Groq
-from phi.tools.yfinance import YFinanceTools
-from phi.tools.duckduckgo import DuckDuckGo
+"""Streamlit Portfolio Intelligence Workbench powered by ``financial_analyst``."""
+
+from __future__ import annotations
+
+import json
 import os
-from dotenv import load_dotenv
 import re
-import time
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from typing import Any, Literal, cast
 
-# Load environment variables
-load_dotenv()
+import httpx
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
 
-
-# Define Agents
-web_search_agent = Agent(
-    name="Web Search Agent",
-    role="Search the web for the information",
-    model=Groq(id="llama-3.1-8b-instant"),
-    tools=[DuckDuckGo()],
-    instructions=["Always include sources"],
-    show_tools_calls=False,
-    markdown=True,
+from financial_analyst.agents.critic import build_advisory_brief, convert_eur_to_display
+from financial_analyst.agents.graph import run_analysis
+from financial_analyst.config import ProviderName, Settings
+from financial_analyst.connectors import (
+    build_demo_snapshot,
+    fetch_snapshot_from_bridge,
+    parse_snapshot_payload,
 )
+from financial_analyst.llm.router import FakeLLM, LLMRouter
+from financial_analyst.quant import (
+    analyze_risk,
+    analyze_tax_opportunities,
+    build_rebalance_plan,
+    compute_movers,
+    simulate_goals,
+)
+from financial_analyst.schemas.advisory import AdvisoryBrief, AskRequest, AskResponse
+from financial_analyst.schemas.analysis import (
+    MonteCarloResult,
+    MoverItem,
+    RebalancePlan,
+    RiskMetrics,
+    TaxHarvestReport,
+    TaxLotCandidate,
+)
+from financial_analyst.schemas.portfolio import PortfolioSnapshot
 
-finance_agent = Agent(
-    name="Finance AI Agent",
-    model=Groq(id="llama-3.1-8b-instant"),
-    tools=[
-        YFinanceTools(
-            stock_price=True,
-            analyst_recommendations=True,
-            stock_fundamentals=True,
-            company_news=True,
-            historical_prices=True,
-            technical_indicators=True
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+@dataclass(frozen=True, slots=True)
+class DashboardData:
+    """Aggregated deterministic quant and advisory payload for workbench tabs."""
+
+    snapshot: PortfolioSnapshot
+    risk: RiskMetrics
+    movers: list[MoverItem]
+    rebalance: RebalancePlan
+    tax: TaxHarvestReport
+    monte_carlo: list[MonteCarloResult]
+    brief: AdvisoryBrief
+
+
+def sanitize_chat_query(raw: str) -> str:
+    """Strip ASCII control characters while preserving tickers, percentages, JSON, and CSV."""
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _CONTROL_CHARS_RE.sub("", normalized)
+    return cleaned.strip()
+
+
+def prepare_dashboard_data(
+    snapshot: PortfolioSnapshot,
+    add_eur: Decimal = Decimal("0"),
+    risk_free_rate_pct: float = 3.0,
+    seed: int | None = 42,
+) -> DashboardData:
+    """Compute all deterministic risk, mover, rebalance, tax, MC, and brief outputs."""
+    if not add_eur.is_finite() or add_eur < Decimal("0"):
+        raise ValueError("add_eur must be a finite non-negative Decimal")
+
+    risk = analyze_risk(snapshot, risk_free_rate_pct=risk_free_rate_pct)
+    movers = compute_movers(snapshot, days=7)
+    rebalance = build_rebalance_plan(snapshot, add_eur=add_eur)
+    tax = analyze_tax_opportunities(snapshot)
+    monte_carlo = simulate_goals(
+        snapshot,
+        annual_volatility=risk.annualized_volatility_pct,
+        seed=seed,
+    )
+    brief = build_advisory_brief(
+        snapshot=snapshot,
+        answer_text="",
+        quant_findings={
+            "risk": risk.model_dump(mode="json"),
+            "lookthrough_xray": {
+                "overlap_pairs": [
+                    p.model_dump(mode="json") for p in snapshot.lookthrough.overlap_pairs
+                ]
+            },
+        },
+        tax_rebalance_findings={
+            "rebalance": rebalance.model_dump(mode="json"),
+            "tax": tax.model_dump(mode="json"),
+        },
+        market_findings={},
+    )
+    return DashboardData(
+        snapshot=snapshot,
+        risk=risk,
+        movers=movers,
+        rebalance=rebalance,
+        tax=tax,
+        monte_carlo=monte_carlo,
+        brief=brief,
+    )
+
+
+def execute_workbench_chat(
+    *,
+    snapshot: PortfolioSnapshot,
+    question: str,
+    mode: Literal["ask", "brief", "audit"] = "ask",
+    history: list[tuple[str, str]] | None = None,
+    add_eur: Decimal = Decimal("0"),
+    analyst_api_url: str | None = None,
+    provider_override: ProviderName | None = None,
+    api_key_override: str | None = None,
+    fake_llm: FakeLLM | None = None,
+    http_transport: httpx.BaseTransport | None = None,
+) -> AskResponse:
+    """Execute a multi-agent query against ``ANALYST_API_URL`` or local ``run_analysis``."""
+    clean_question = sanitize_chat_query(question)
+    if not clean_question:
+        raise ValueError("Question must not be empty.")
+
+    clean_key = (api_key_override or "").strip() or None
+    target_url = (analyst_api_url or "").strip().rstrip("/")
+    if target_url:
+        payload = AskRequest(
+            question=clean_question,
+            mode=mode,
+            history=list(history or []),
+            snapshot=snapshot,
+            add_eur=add_eur,
+        )
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if provider_override is not None:
+            headers["X-LLM-Provider"] = provider_override
+        if clean_key is not None:
+            headers["X-LLM-Api-Key"] = clean_key
+
+        with httpx.Client(
+            timeout=60.0,
+            follow_redirects=False,
+            transport=http_transport,
+        ) as client:
+            response = client.post(
+                f"{target_url}/v1/ask",
+                json=payload.model_dump(mode="json"),
+                headers=headers,
+            )
+            response.raise_for_status()
+            return AskResponse.model_validate(response.json())
+
+    settings = Settings()
+    router = LLMRouter(settings=settings, fake_llm=fake_llm)
+    return run_analysis(
+        snapshot=snapshot,
+        question=clean_question,
+        mode=mode,
+        history=history,
+        api_key_override=clean_key,
+        provider_override=provider_override,
+        add_eur=add_eur,
+        llm_router=router,
+        settings=settings,
+    )
+
+
+def _format_money(amount_eur: Decimal, snapshot: PortfolioSnapshot) -> str:
+    converted, ccy = convert_eur_to_display(amount_eur, snapshot)
+    return f"{converted:,.2f} {ccy}"
+
+
+def _build_net_worth_figure(snapshot: PortfolioSnapshot) -> go.Figure:
+    rows = [
+        {"date": pt.date, "value_eur": float(pt.value_eur)}
+        for pt in snapshot.net_worth_series
+    ]
+    df = pd.DataFrame(rows)
+    if df.empty:
+        fig = go.Figure()
+        fig.update_layout(title="Net Worth Trajectory (No History)")
+        return fig
+    fig = px.area(
+        df,
+        x="date",
+        y="value_eur",
+        title="Net Worth Trajectory (EUR)",
+        labels={"date": "Date", "value_eur": "Value (EUR)"},
+    )
+    fig.update_layout(margin={"l": 20, "r": 20, "t": 45, "b": 20})
+    return fig
+
+
+def _build_allocation_figure(snapshot: PortfolioSnapshot) -> go.Figure:
+    buckets = snapshot.overview.by_class or snapshot.overview.by_platform
+    rows = [{"name": b.name, "value_eur": float(b.value_eur)} for b in buckets]
+    df = pd.DataFrame(rows)
+    if df.empty:
+        fig = go.Figure()
+        fig.update_layout(title="Portfolio Allocation (Empty)")
+        return fig
+    fig = px.pie(
+        df,
+        names="name",
+        values="value_eur",
+        hole=0.45,
+        title="Portfolio Allocation by Asset Class (EUR)",
+    )
+    fig.update_layout(margin={"l": 20, "r": 20, "t": 45, "b": 20})
+    return fig
+
+
+def _build_correlation_heatmap(risk: RiskMetrics) -> go.Figure:
+    assets = list(risk.correlation_matrix.keys())
+    if not assets:
+        fig = go.Figure()
+        fig.update_layout(title="Asset Correlation Matrix (Insufficient History)")
+        return fig
+    z = [
+        [risk.correlation_matrix.get(row_a, {}).get(col_b, 0.0) for col_b in assets]
+        for row_a in assets
+    ]
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=z,
+            x=assets,
+            y=assets,
+            zmin=-1.0,
+            zmax=1.0,
+            colorscale="RdBu",
+            reversescale=True,
+            text=[[f"{val:.2f}" for val in row] for row in z],
+            texttemplate="%{text}",
+        )
+    )
+    fig.update_layout(
+        title="Daily Return Correlation Matrix",
+        margin={"l": 20, "r": 20, "t": 45, "b": 20},
+    )
+    return fig
+
+
+def _build_rebalance_bar_figure(snapshot: PortfolioSnapshot) -> go.Figure:
+    buckets = snapshot.rebalance.buckets
+    if not buckets:
+        fig = go.Figure()
+        fig.update_layout(title="Current vs Target Allocation (No Targets Set)")
+        return fig
+    rows: list[dict[str, Any]] = []
+    for bucket in buckets:
+        rows.append(
+            {"asset_class": bucket.asset_class, "series": "Current (%)", "pct": bucket.current_pct}
+        )
+        rows.append(
+            {"asset_class": bucket.asset_class, "series": "Target (%)", "pct": bucket.target_pct}
+        )
+    df = pd.DataFrame(rows)
+    fig = px.bar(
+        df,
+        x="asset_class",
+        y="pct",
+        color="series",
+        barmode="group",
+        title="Current vs Target Asset Class Weights (%)",
+        labels={"asset_class": "Asset Class", "pct": "Weight (%)", "series": ""},
+    )
+    fig.update_layout(margin={"l": 20, "r": 20, "t": 45, "b": 20})
+    return fig
+
+
+def _build_monte_carlo_figure(results: list[MonteCarloResult]) -> go.Figure:
+    if not results:
+        fig = go.Figure()
+        fig.update_layout(title="Goal Projections (No Goals Configured)")
+        return fig
+    rows: list[dict[str, Any]] = []
+    for item in results:
+        rows.append(
+            {"goal": item.goal_name, "percentile": "P10 (Conservative)", "eur": float(item.p10_eur)}
+        )
+        rows.append(
+            {"goal": item.goal_name, "percentile": "P50 (Median)", "eur": float(item.p50_eur)}
+        )
+        rows.append(
+            {"goal": item.goal_name, "percentile": "P90 (Optimistic)", "eur": float(item.p90_eur)}
+        )
+        rows.append(
+            {"goal": item.goal_name, "percentile": "Target", "eur": float(item.target_eur)}
+        )
+    df = pd.DataFrame(rows)
+    fig = px.bar(
+        df,
+        x="goal",
+        y="eur",
+        color="percentile",
+        barmode="group",
+        title="Monte Carlo Terminal Wealth Percentiles vs Target (EUR)",
+        labels={"goal": "Goal", "eur": "Value (EUR)", "percentile": ""},
+    )
+    fig.update_layout(margin={"l": 20, "r": 20, "t": 45, "b": 20})
+    return fig
+
+
+def _tax_candidates_df(candidates: list[TaxLotCandidate]) -> pd.DataFrame:
+    if not candidates:
+        return pd.DataFrame()
+    return pd.DataFrame(
+        [
+            {
+                "Platform": c.platform,
+                "Asset": c.asset,
+                "Ticker": c.ticker,
+                "Held Days": c.held_days,
+                "Term": c.term,
+                "Action": c.action,
+                "Gain (EUR)": float(c.gain_eur),
+                "Gain (Native)": float(c.gain_native) if c.gain_native is not None else None,
+                "Currency": c.currency,
+                "Days to LT": c.days_to_long_term,
+                "Rationale": c.rationale,
+            }
+            for c in candidates
+        ]
+    )
+
+
+def _render_executive_tab(data: DashboardData) -> None:
+    snap = data.snapshot
+    brief = data.brief
+    st.subheader(brief.headline)
+    st.caption(
+        f"Snapshot as of `{snap.as_of or 'N/A'}` · "
+        f"Display currency `{snap.display_currency}` · Read-only analytical workbench"
+    )
+
+    c1, c2, c3, c4 = st.columns(4)
+    delta_str = (
+        f"{snap.overview.today_change_pct:+.2f}%"
+        if snap.overview.today_change_pct is not None
+        else None
+    )
+    c1.metric(
+        "Total Portfolio",
+        _format_money(snap.overview.total_eur, snap),
+        delta_str,
+    )
+    c2.metric("Unrealized Gain", _format_money(snap.overview.unrealized_gain_eur, snap))
+    c3.metric(
+        "Portfolio XIRR",
+        f"{snap.performance.xirr_pct:.2f}%" if snap.performance.xirr_pct is not None else "N/A",
+    )
+    c4.metric(
+        "Max Rebalance Drift",
+        f"{data.rebalance.max_drift_pct:.2f}%",
+    )
+
+    st.markdown(f"**Executive Summary:** {brief.executive_summary}")
+
+    col_left, col_right = st.columns(2)
+    with col_left:
+        st.plotly_chart(_build_net_worth_figure(snap), use_container_width=True)
+    with col_right:
+        st.plotly_chart(_build_allocation_figure(snap), use_container_width=True)
+
+    st.markdown("### Committee Recommendations")
+    rec_rows = [
+        {
+            "Priority": r.priority.upper(),
+            "Category": r.category,
+            "Title": r.title,
+            "Rationale": r.rationale,
+            "Est. Impact": _format_money(r.estimated_impact_eur, snap)
+            if r.estimated_impact_eur is not None
+            else "—",
+        }
+        for r in brief.recommendations
+    ]
+    st.dataframe(pd.DataFrame(rec_rows), use_container_width=True, hide_index=True)
+
+    if data.movers:
+        st.markdown("### 7-Day Movers")
+        mover_rows = [
+            {
+                "Asset": m.asset,
+                "Platform": m.platform,
+                "Change (%)": round(m.change_pct, 2),
+                "Change (EUR)": float(m.change_eur),
+                "Start (EUR)": float(m.start_price_eur),
+                "End (EUR)": float(m.end_price_eur),
+            }
+            for m in data.movers
+        ]
+        st.dataframe(pd.DataFrame(mover_rows), use_container_width=True, hide_index=True)
+
+    if brief.risks or brief.assumptions_and_gaps:
+        st.markdown("### Risks & Data Gaps")
+        for item in brief.risks:
+            st.warning(item)
+        for gap in brief.assumptions_and_gaps:
+            st.info(gap)
+    st.caption(brief.disclaimer)
+
+
+def _render_risk_tab(data: DashboardData) -> None:
+    risk = data.risk
+    st.subheader("Portfolio Risk, Tail Exposure & Correlation")
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric(
+        "Ann. Return",
+        f"{risk.annualized_return_pct:.2f}%" if risk.annualized_return_pct is not None else "N/A",
+    )
+    m2.metric(
+        "Ann. Volatility",
+        (
+            f"{risk.annualized_volatility_pct:.2f}%"
+            if risk.annualized_volatility_pct is not None
+            else "N/A"
         ),
-    ],
-    instructions=[
-        "Use tables to display the data.",
-        "Include technical indicators and historical prices to highlight trends."
-    ],
-    show_tool_calls=False,
-    markdown=True,
-)
+    )
+    m3.metric(
+        "Sharpe Ratio",
+        f"{risk.sharpe_ratio:.2f}" if risk.sharpe_ratio is not None else "N/A",
+    )
+    m4.metric(
+        "Sortino Ratio",
+        f"{risk.sortino_ratio:.2f}" if risk.sortino_ratio is not None else "N/A",
+    )
 
-multi_ai_agent = Agent(
-    team=[web_search_agent, finance_agent],
-    model=Groq(id="llama-3.1-8b-instant"),
-    instructions=["Always include sources", "Include technical indicators and historical prices to highlight trends."],
-    show_tool_calls=False,
-    markdown=True,
-)
+    m5, m6, m7, m8 = st.columns(4)
+    m5.metric(
+        "Max Drawdown",
+        f"{risk.max_drawdown_pct:.2f}%" if risk.max_drawdown_pct is not None else "N/A",
+    )
+    m6.metric(
+        "Daily VaR (95%)",
+        f"{risk.var_95_daily_pct:.2f}%" if risk.var_95_daily_pct is not None else "N/A",
+    )
+    m7.metric(
+        "Daily CVaR (95%)",
+        f"{risk.cvar_95_daily_pct:.2f}%" if risk.cvar_95_daily_pct is not None else "N/A",
+    )
+    m8.metric("Effective Holdings (1/HHI)", f"{risk.effective_holdings:.2f}")
 
-# Streamlit UI
-st.title("Multi-Functional AI Chatbot")
+    st.plotly_chart(_build_correlation_heatmap(risk), use_container_width=True)
 
-# Sidebar for agent selection
-st.sidebar.header("Settings")
-agent_option = st.sidebar.selectbox(
-    "Choose an agent:",
-    ("Multi AI Agent", "Web Search Agent", "Finance AI Agent"),
-)
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.markdown("**Broker Concentration (%)**")
+        st.dataframe(
+            pd.DataFrame(
+                [{"Broker": k, "Weight (%)": v} for k, v in risk.broker_concentration.items()]
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+    with c2:
+        st.markdown("**Currency Exposure (%)**")
+        st.dataframe(
+            pd.DataFrame(
+                [{"Currency": k, "Weight (%)": v} for k, v in risk.currency_concentration.items()]
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+    with c3:
+        st.markdown("**Look-through Sector Exposure (%)**")
+        st.dataframe(
+            pd.DataFrame(
+                [{"Sector": k, "Weight (%)": v} for k, v in risk.sector_concentration.items()]
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
 
-# Input field for queries
-user_input = st.text_input("Ask me anything (e.g., Stock analysis for TSLA, AAPL):")
-
-# Select agent based on user choice
-if agent_option == "Multi AI Agent":
-    selected_agent = multi_ai_agent
-elif agent_option == "Web Search Agent":
-    selected_agent = web_search_agent
-else:
-    selected_agent = finance_agent
-
-# Process response
-if user_input:
-    # Input sanitization
-    safe_input = re.sub(r"[^a-zA-Z0-9 ]", "", user_input)
-    with st.spinner("Processing your request..."):
-        try:
-            response = selected_agent.run(safe_input)
-            if response and response.content:
-                st.markdown(response.content)
-            else:
-                st.warning("No data found. Please refine your query.")
-        except Exception as e:
-            st.error(f"An error occurred: {e}")
-
-# Additional functionalities
-st.sidebar.header("Additional Functionalities")
-
-# Predefined stock list for dropdown
-stock_list = ["AAPL", "TSLA", "GOOGL", "AMZN"]
-stock_symbol = st.sidebar.selectbox("Select Stock Symbol", stock_list)
-
-# Fetch Stock Data for Selected Symbol
-if st.sidebar.button("Fetch Stock Data") and stock_symbol:
-    with st.spinner(f"Fetching data for {stock_symbol}..."):
-        try:
-            response = finance_agent.run(f"Summarize analyst recommendations, share the latest news, and display candlestick patterns for {stock_symbol}")
-            if response and response.content:
-                st.markdown(response.content)
-            else:
-                st.warning(f"No data found for {stock_symbol}.")
-        except Exception as e:
-            st.error(f"An error occurred: {e}")
-
-# Web Search Example
-if st.sidebar.button("Search Latest Tech News"):
-    with st.spinner("Searching the web..."):
-        try:
-            response = web_search_agent.run("Latest technology news")
-            if response and response.content:
-                st.markdown(response.content)
-            else:
-                st.warning("No tech news found.")
-        except Exception as e:
-            st.error(f"An error occurred: {e}")
+    if risk.insufficient_history_assets:
+        st.info(
+            "Insufficient price history for: " + ", ".join(risk.insufficient_history_assets)
+        )
 
 
+def _render_rebalance_tax_tab(data: DashboardData) -> None:
+    rebal = data.rebalance
+    tax = data.tax
 
-st.sidebar.markdown("---")
-st.sidebar.markdown("Powered by Phi AI Agents")
+    st.subheader("Rebalance Planner & Jurisdiction-Isolated Tax Optimization")
+    st.plotly_chart(_build_rebalance_bar_figure(data.snapshot), use_container_width=True)
+
+    col_cash, col_full = st.columns(2)
+    with col_cash:
+        st.markdown(f"#### Zero-Sell New Cash Allocation ({rebal.add_eur:.2f} EUR)")
+        if rebal.new_cash_allocations:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Asset Class": a.asset_class,
+                            "Buy (EUR)": float(a.amount_eur),
+                            "Candidates": ", ".join(a.candidate_assets),
+                        }
+                        for a in rebal.new_cash_allocations
+                    ]
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.caption(
+                "Enter a positive New Cash (EUR) amount in the sidebar to compute zero-sell buys."
+            )
+
+    with col_full:
+        st.markdown("#### Full Rebalance Schedule")
+        if rebal.full_rebalance_trades:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Class": t.asset_class,
+                            "Action": t.action.upper(),
+                            "Current (%)": t.current_pct,
+                            "Target (%)": t.target_pct,
+                            "Amount (EUR)": float(t.amount_eur),
+                            "Tax Note": t.tax_note or "",
+                        }
+                        for t in rebal.full_rebalance_trades
+                    ]
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.caption("Portfolio is aligned or no target weights are set.")
+
+    st.divider()
+    col_in, col_eur = st.columns(2)
+    with col_in:
+        india = tax.india_fy
+        st.markdown(f"#### India FY {india.fy_label} (INR Isolated)")
+        st.metric(
+            "Remaining ₹1.25L LTCG Headroom",
+            f"INR {india.ltcg_remaining_headroom_inr:,.2f}",
+            f"Harvestable: INR {india.estimated_harvestable_ltcg_inr:,.2f}",
+        )
+        gain_df = _tax_candidates_df(india.gain_harvest_candidates)
+        if not gain_df.empty:
+            st.markdown("**LTCG Gain-Harvest Candidates**")
+            st.dataframe(gain_df, use_container_width=True, hide_index=True)
+        watch_in_df = _tax_candidates_df(india.near_long_term_watch)
+        if not watch_in_df.empty:
+            st.markdown("**45-Day ST → LT Watch (India)**")
+            st.dataframe(watch_in_df, use_container_width=True, hide_index=True)
+
+    with col_eur:
+        eur = tax.eur_bucket
+        st.markdown("#### EUR Bucket (IBKR / Binance Isolated)")
+        st.metric(
+            "Harvestable EUR Unrealized Losses",
+            f"{eur.total_harvestable_loss_eur:,.2f} EUR",
+        )
+        loss_df = _tax_candidates_df(eur.loss_harvest_candidates)
+        if not loss_df.empty:
+            st.markdown("**EUR Tax-Loss Harvest Candidates**")
+            st.dataframe(loss_df, use_container_width=True, hide_index=True)
+        watch_eur_df = _tax_candidates_df(eur.near_long_term_watch)
+        if not watch_eur_df.empty:
+            st.markdown("**45-Day ST → LT Watch (EUR)**")
+            st.dataframe(watch_eur_df, use_container_width=True, hide_index=True)
+
+    for warn in tax.warnings:
+        st.warning(warn)
+
+
+def _render_monte_carlo_tab(data: DashboardData) -> None:
+    st.subheader("FIRE & Financial Goal Monte Carlo Projections")
+    if not data.monte_carlo:
+        st.info("No financial goals configured in this snapshot.")
+        return
+
+    st.plotly_chart(_build_monte_carlo_figure(data.monte_carlo), use_container_width=True)
+    rows = [
+        {
+            "Goal": mc.goal_name,
+            "Kind": mc.goal_kind,
+            "Target (EUR)": float(mc.target_eur),
+            "Current (EUR)": float(mc.current_eur),
+            "Horizon (mo)": mc.horizon_months,
+            "Success (%)": mc.success_probability_pct,
+            "P10 (EUR)": float(mc.p10_eur),
+            "P50 (EUR)": float(mc.p50_eur),
+            "P90 (EUR)": float(mc.p90_eur),
+            "80%-Conf Monthly (EUR)": float(mc.required_monthly_contribution_80pct),
+        }
+        for mc in data.monte_carlo
+    ]
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+
+def _render_chat_tab(
+    snapshot: PortfolioSnapshot,
+    add_eur: Decimal,
+    analyst_api_url: str,
+    provider_choice: str,
+    api_key_input: str,
+) -> None:
+    st.subheader("Multi-Agent Investment Committee Chat")
+    mode = cast(
+        Literal["ask", "brief", "audit"],
+        st.selectbox("Orchestration Mode", ["ask", "brief", "audit"], index=0),
+    )
+
+    if "workbench_chat_history" not in st.session_state:
+        st.session_state["workbench_chat_history"] = []
+
+    history: list[tuple[str, str]] = list(st.session_state["workbench_chat_history"])
+    for role, content in history:
+        with st.chat_message(role):
+            st.markdown(content)
+
+    raw_prompt = st.chat_input(
+        "Ask about BRK.B, VaR, India ₹1.25L LTCG headroom, or portfolio rebalancing..."
+    )
+    if not raw_prompt:
+        return
+
+    clean_prompt = sanitize_chat_query(raw_prompt)
+    if not clean_prompt:
+        st.warning("Query cannot be empty.")
+        return
+
+    with st.chat_message("user"):
+        st.markdown(clean_prompt)
+
+    provider_override: ProviderName | None = (
+        None if provider_choice == "auto" else cast(ProviderName, provider_choice)
+    )
+    fake_llm = FakeLLM() if provider_override == "fake" else None
+
+    with st.chat_message("assistant"):
+        with st.spinner("Running multi-agent committee..."):
+            try:
+                response = execute_workbench_chat(
+                    snapshot=snapshot,
+                    question=clean_prompt,
+                    mode=mode,
+                    history=history,
+                    add_eur=add_eur,
+                    analyst_api_url=analyst_api_url,
+                    provider_override=provider_override,
+                    api_key_override=api_key_input,
+                    fake_llm=fake_llm,
+                )
+            except Exception as exc:
+                st.error(f"Analysis failed: {exc}")
+                return
+
+        st.markdown(response.answer)
+        meta_parts = [
+            f"status={response.status}",
+            f"model={response.model or 'n/a'}",
+            f"tokens={response.input_tokens}/{response.output_tokens}",
+        ]
+        if response.tools_called:
+            meta_parts.append(f"tools={', '.join(response.tools_called)}")
+        st.caption(" · ".join(meta_parts))
+
+    history.append(("user", clean_prompt))
+    history.append(("assistant", response.answer))
+    st.session_state["workbench_chat_history"] = history[-20:]
+
+
+def _load_sidebar_snapshot() -> PortfolioSnapshot:
+    st.sidebar.header("Portfolio Snapshot")
+    source_mode = st.sidebar.radio(
+        "Snapshot Source",
+        ["Demo Snapshot (EUR 45,000)", "Upload Sangam JSON", "Live Sangam Bridge"],
+        index=0,
+    )
+
+    if source_mode == "Upload Sangam JSON":
+        uploaded = st.sidebar.file_uploader("Upload Sangam Snapshot JSON", type=["json"])
+        if uploaded is not None:
+            try:
+                raw_payload = json.loads(uploaded.getvalue().decode("utf-8"))
+                if not isinstance(raw_payload, dict):
+                    raise ValueError("Uploaded JSON must be an object.")
+                return parse_snapshot_payload(raw_payload)
+            except Exception as exc:
+                st.sidebar.error(f"Invalid snapshot JSON: {exc}")
+        return build_demo_snapshot()
+
+    if source_mode == "Live Sangam Bridge":
+        bridge_url = st.sidebar.text_input(
+            "Sangam Bridge URL",
+            value=os.getenv("SANGAM_BRIDGE_URL", "http://127.0.0.1:8000"),
+        )
+        if bridge_url.strip():
+            try:
+                return fetch_snapshot_from_bridge(bridge_url.strip())
+            except Exception as exc:
+                st.sidebar.warning(f"Bridge unreachable ({exc}); using demo snapshot.")
+        return build_demo_snapshot()
+
+    return build_demo_snapshot()
+
+
+def main() -> None:
+    """Render the Streamlit Portfolio Intelligence Workbench."""
+    st.set_page_config(
+        page_title="Sangam Portfolio Intelligence Workbench",
+        layout="wide",
+    )
+    st.title("Sangam Portfolio Intelligence Workbench")
+
+    snapshot = _load_sidebar_snapshot()
+
+    st.sidebar.header("Quantitative Controls")
+    add_eur_raw = st.sidebar.number_input(
+        "New Cash to Deploy (EUR)",
+        min_value=0.0,
+        value=0.0,
+        step=100.0,
+    )
+    try:
+        add_eur = Decimal(str(add_eur_raw)).quantize(Decimal("0.01"))
+    except InvalidOperation:
+        add_eur = Decimal("0.00")
+
+    rf_rate = float(
+        st.sidebar.number_input(
+            "Risk-Free Rate (%)",
+            min_value=0.0,
+            max_value=20.0,
+            value=3.0,
+            step=0.25,
+        )
+    )
+
+    st.sidebar.header("Multi-Agent Runtime")
+    analyst_api_url = st.sidebar.text_input(
+        "ANALYST_API_URL (optional)",
+        value=os.getenv("ANALYST_API_URL", ""),
+        help="Leave blank to run LangGraph locally; set e.g. http://127.0.0.1:8001 for API mode.",
+    )
+    provider_choice = st.sidebar.selectbox(
+        "LLM Provider",
+        ["auto", "google", "groq", "openai", "fake"],
+        index=0,
+    )
+    api_key_input = st.sidebar.text_input(
+        "Ephemeral LLM API Key (in-memory only)",
+        type="password",
+        help="Never persisted to disk or session state.",
+    )
+
+    dashboard_data = prepare_dashboard_data(
+        snapshot=snapshot,
+        add_eur=add_eur,
+        risk_free_rate_pct=rf_rate,
+        seed=42,
+    )
+
+    tabs = st.tabs(
+        [
+            "Executive Brief",
+            "Risk & Correlation",
+            "Rebalance & Tax Harvest",
+            "FIRE Monte Carlo",
+            "Multi-Agent Chat",
+        ]
+    )
+
+    with tabs[0]:
+        _render_executive_tab(dashboard_data)
+    with tabs[1]:
+        _render_risk_tab(dashboard_data)
+    with tabs[2]:
+        _render_rebalance_tax_tab(dashboard_data)
+    with tabs[3]:
+        _render_monte_carlo_tab(dashboard_data)
+    with tabs[4]:
+        _render_chat_tab(
+            snapshot=snapshot,
+            add_eur=add_eur,
+            analyst_api_url=analyst_api_url,
+            provider_choice=provider_choice,
+            api_key_input=api_key_input,
+        )
+
+
+if __name__ == "__main__":
+    main()
+
+
+__all__ = [
+    "DashboardData",
+    "execute_workbench_chat",
+    "main",
+    "prepare_dashboard_data",
+    "sanitize_chat_query",
+]

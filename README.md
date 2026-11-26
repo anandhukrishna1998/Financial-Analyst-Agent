@@ -1,40 +1,101 @@
-# Multi-Functional AI Agent Chatbot
+# Financial Analyst — Multi-Agent Portfolio Intelligence
 
-This project consists of a Streamlit-based AI-powered chatbot that leverages multiple agents to perform web searches and provide financial data analysis using Yahoo Finance.
+Read-only LangGraph multi-agent investment committee, deterministic quantitative finance engine, FastAPI service, CLI, and Streamlit Portfolio Intelligence Workbench built to integrate cleanly with **Sangam**.
 
-## Overview
+## Architecture Overview
 
-The system is built around three main components:
-1. **Web Search Agent** - Searches the web for relevant information and includes sources in the results.
-2. **Finance AI Agent** - Provides detailed financial analysis, including stock data, analyst recommendations, company news, and technical indicators, using Yahoo Finance.
-3. **Multi AI Agent** - A combination of both the Web Search and Finance AI Agents, designed to answer queries that require both web search results and financial analysis.
+```text
+Sangam Bridge / JSON Snapshot (EUR canonical)
+        │
+        ▼
+┌──────────────────────────────────────────────────────────┐
+│                 LangGraph Supervisor                     │
+│  Intent routing: quick Q&A | brief | full committee      │
+└───────┬────────────────────┬───────────────────┬─────────┘
+        ▼                    ▼                   ▼
+ PortfolioQuantAgent   TaxRebalanceAgent   MarketMacroAgent
+ (Risk/VaR/Sharpe/HHI) (Rebalance + India  (yfinance + sanitized
+ (7d Movers/MonteCarlo) FY ₹1.25L / EUR)    DuckDuckGo research)
+        └────────────────────┬───────────────────┘
+                             ▼
+                  CriticSynthesizerAgent
+       (Number grounding, currency display, markdown tables,
+        completeness disclosures, AdvisoryBrief synthesis)
+```
 
-The chatbot allows users to interact with these agents in a seamless manner via a web interface built with Streamlit.
+### Core Guarantees
+- **Read-Only by Construction:** Zero trade execution, order placement, or broker mutation tools.
+- **Deterministic Quant First:** All metrics (Sharpe, Sortino, Max Drawdown, Calmar, VaR/CVaR, HHI, Correlation, Rebalance schedules, India FY ₹1,25,000 LTCG vs EUR TLH, and GBM Monte Carlo) are computed deterministically in `financial_analyst.quant`.
+- **Jurisdiction-Isolated Tax Logic:** India FY (INR, Upstox) and EUR bucket (IBKR/Binance) are tracked independently, including 45-day short-term-to-long-term watches and unreconciled lot exclusions.
+- **Secret Isolation:** API keys use Pydantic `SecretStr` and per-request headers (`X-LLM-Api-Key`, `X-LLM-Provider`) are never persisted to disk, session state, or logs.
 
-## Components
+## Sangam Integration
 
-### 1. Web Search Agent
-- This agent utilizes **Gemini** (Google model) to search the web for information and returns the results along with sources.
-- It uses the **DuckDuckGo** search tool for querying the web.
+Financial Analyst consumes Sangam's canonical EUR `PortfolioSnapshot` JSON either via:
+1. Direct POST payloads to `/v1/ask`, `/v1/ask/stream`, or `/v1/analyze/portfolio`.
+2. Read-only HTTP bridge polling (`fetch_snapshot_from_bridge`) against `/api/assistant/snapshot`.
+3. Local JSON snapshot files (`load_snapshot_from_file`).
 
-### 2. Finance AI Agent
-- This agent utilizes **Gemini** (Google model) for financial analysis.
-- It integrates with **Yahoo Finance** tools to provide:
-  - Stock prices
-  - Analyst recommendations
-  - Company fundamentals
-  - Latest company news
-  - Financial data analysis (e.g., historical prices, technical indicators)
+### Hardened Container Runtime (`Dockerfile`)
+The included `Dockerfile` builds a non-root `python:3.12-slim` image (`USER 10001:10001`, `HOME=/tmp`) compatible with Sangam's hardened `compose.yml` security profile:
+- `read_only: true`
+- `tmpfs: [/tmp]`
+- `cap_drop: [ALL]`
+- `security_opt: [no-new-privileges:true]`
 
-### 3. Multi AI Agent
-- Combines the capabilities of both the Web Search and Finance AI Agents to provide a comprehensive response to queries.
-- Supports queries requiring both web search and financial data.
+```bash
+docker build -t financial-analyst:latest .
+docker run --rm -p 8001:8001 --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true financial-analyst:latest
+```
 
-## Features
+## FastAPI Service Endpoints
 
-- **Agent Selection**: Users can select from the available agents (Web Search Agent, Finance AI Agent, or Multi AI Agent) through a sidebar interface.
-- **Stock Data Fetching**: Users can input stock symbols (e.g., AAPL, TSLA) to get detailed stock analysis, including recommendations, news, and technical indicators.
-- **Search Functionality**: Users can search the web for the latest news or any other queries.
-- **Progress Bar**: A progress bar is included to show real-time processing during long queries.
+Start the API server (`uvicorn --factory financial_analyst.api.app:create_app --host 127.0.0.1 --port 8001` or `analyst serve`):
 
+- `GET /health` — Service liveness, active provider, reasoning model, and configuration status.
+- `POST /v1/ask` — Run LangGraph portfolio Q&A / brief / audit (`AskRequest` -> `AskResponse`).
+- `POST /v1/ask/stream` — Server-Sent Events (`text/event-stream`) emitting `node_update` progress frames and a final `AskResponse` payload.
+- `POST /v1/analyze/portfolio` — Combined deterministic `FullQuantAnalysis`, `AdvisoryBrief`, and multi-agent `AskResponse`.
 
+Optional per-request headers:
+- `X-LLM-Provider`: `google` | `groq` | `openai` | `fake`
+- `X-LLM-Api-Key`: Ephemeral provider credential (never logged or echoed)
+
+## CLI (`analyst`)
+
+```bash
+# Run a portfolio question on the built-in EUR 45,000 demo snapshot or a Sangam JSON export
+uv run analyst ask "How concentrated is my portfolio?" --snapshot path/to/snapshot.json --json
+
+# Run a full deterministic quant + multi-agent audit
+uv run analyst audit --add-eur 1000 --provider google
+
+# Start the FastAPI server
+uv run analyst serve --host 127.0.0.1 --port 8001
+```
+
+`financial_agent.py` is preserved as a backwards-compatible CLI wrapper around `financial_analyst.cli`.
+
+## Streamlit Workbench (`playground.py`)
+
+Launch the multi-tab Portfolio Intelligence Workbench:
+
+```bash
+uv run streamlit run playground.py
+```
+
+Tabs:
+1. **Executive Brief** — KPIs, `AdvisoryBrief`, net worth trajectory, asset-class allocation, and 7-day movers.
+2. **Risk & Correlation** — Sharpe/Sortino/Calmar/VaR/CVaR/HHI metrics, Plotly correlation heatmap, and broker/currency/sector concentration.
+3. **Rebalance & Tax Harvest** — Zero-sell new-cash allocation, full rebalance schedule, India FY ₹1.25L LTCG headroom, EUR TLH, and 45-day ST→LT watch.
+4. **FIRE Monte Carlo** — P10/P50/P90 terminal wealth projections and 80%-confidence required monthly contributions.
+5. **Multi-Agent Chat** — Interactive committee chat preserving tickers (`BRK.B`, `$AAPL`), percentages, and JSON/CSV queries via local `run_analysis` or remote `ANALYST_API_URL`.
+
+## Development & Verification
+
+```bash
+uv sync --group dev
+uv run pytest -v
+uv run ruff check src tests playground.py financial_agent.py
+uv run mypy src tests
+```
