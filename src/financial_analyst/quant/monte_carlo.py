@@ -117,12 +117,19 @@ def _solve_required_monthly_contribution(
     gap = max(0.0, target_eur - initial_eur)
     high = max(100.0, (gap / max(1, horizon_months)) * 2.0)
 
+    max_high = max(1e12, gap * 2.0)
     while (
         _terminal_success_probability(initial_eur, high, target_eur, growth_factors)
         < _TARGET_CONFIDENCE_PCT
-        and high < 1e9
+        and high < max_high
     ):
         high *= 2.0
+
+    if (
+        _terminal_success_probability(initial_eur, high, target_eur, growth_factors)
+        < _TARGET_CONFIDENCE_PCT
+    ):
+        return Decimal(f"{high:.2f}")
 
     for _ in range(45):
         mid = 0.5 * (low + high)
@@ -135,10 +142,12 @@ def _solve_required_monthly_contribution(
             low = mid
 
     required = Decimal(str(high)).quantize(_CENT, rounding=ROUND_CEILING)
-    while (
-        _terminal_success_probability(initial_eur, float(required), target_eur, growth_factors)
-        < _TARGET_CONFIDENCE_PCT
-    ):
+    for _ in range(100):
+        if (
+            _terminal_success_probability(initial_eur, float(required), target_eur, growth_factors)
+            >= _TARGET_CONFIDENCE_PCT
+        ):
+            break
         required = (required + _CENT).quantize(_CENT)
     return required
 

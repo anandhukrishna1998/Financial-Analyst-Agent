@@ -230,3 +230,72 @@ def test_monte_carlo_seeded_reproducibility_and_contribution_solver() -> None:
     auto_vol_res = simulate_goals(snap, annual_volatility=None, paths=500, seed=7)
     assert len(auto_vol_res) == 2
     assert all(r.annual_volatility_pct > 0.0 for r in auto_vol_res)
+
+
+def test_tax_optimizer_excludes_breakeven_and_inr_gain_under_fx_depreciation() -> None:
+    snap = build_demo_snapshot()
+    # Break-even EUR lot and break-even INR lot must not be flagged even with min_loss_eur=0.
+    snap.open_lots.extend(
+        [
+            OpenLot(
+                platform="ibkr",
+                asset="BREAKEVEN_EUR",
+                ticker="BEUR",
+                name="Break Even EUR",
+                kind="etf",
+                opened="2026-06-01",
+                held_days=177,
+                quantity=Decimal("10"),
+                cost_eur=Decimal("1000.00"),
+                current_value_eur=Decimal("1000.00"),
+                unrealized_gain_eur=Decimal("0.00"),
+                cost_native=Decimal("1000.00"),
+                current_value_native=Decimal("1000.00"),
+                unrealized_gain_native=Decimal("0.00"),
+                currency="EUR",
+            ),
+            # INR gain (+50,000 INR) with negative EUR translation (-200 EUR) due to FX drop.
+            OpenLot(
+                platform="upstox",
+                asset="FX_DRAG_INR",
+                ticker="FXDRAG",
+                name="INR Gain FX Loss",
+                kind="stock",
+                opened="2026-05-01",
+                held_days=208,
+                quantity=Decimal("100"),
+                cost_eur=Decimal("2200.00"),
+                current_value_eur=Decimal("2000.00"),
+                unrealized_gain_eur=Decimal("-200.00"),
+                cost_native=Decimal("150000.00"),
+                current_value_native=Decimal("200000.00"),
+                unrealized_gain_native=Decimal("50000.00"),
+                currency="INR",
+            ),
+        ]
+    )
+
+    report = analyze_tax_opportunities(snap, min_loss_eur=Decimal("0"))
+    india_loss_assets = {c.asset for c in report.india_fy.loss_harvest_candidates}
+    eur_loss_assets = {c.asset for c in report.eur_bucket.loss_harvest_candidates}
+
+    assert "BREAKEVEN_EUR" not in eur_loss_assets
+    assert "FX_DRAG_INR" not in india_loss_assets
+    assert "FX_DRAG_INR" not in eur_loss_assets
+
+
+def test_monte_carlo_extreme_target_short_horizon_terminates_cleanly() -> None:
+    snap = build_demo_snapshot()
+    snap.goals = [snap.goals[0]]
+    snap.goals[0].target_eur = Decimal("5000000000.00")
+    snap.goals[0].target_date = "2026-12-25"  # 1-month horizon requiring > 2e9/month
+
+    results = simulate_goals(snap, annual_volatility=15.0, paths=200, seed=99)
+    assert len(results) == 1
+    res = results[0]
+    assert res.horizon_months == 1
+    assert res.required_monthly_contribution_80pct > Decimal("0.00")
+
+    snap.goals[0].monthly_contribution_eur = res.required_monthly_contribution_80pct
+    verified = simulate_goals(snap, annual_volatility=15.0, paths=200, seed=99)
+    assert verified[0].success_probability_pct >= 80.0

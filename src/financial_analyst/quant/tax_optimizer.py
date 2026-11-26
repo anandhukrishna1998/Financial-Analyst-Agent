@@ -132,7 +132,7 @@ def analyze_tax_opportunities(
             india_watch.append(_make_near_lt_candidate(lot, gain_inr, "India FY"))
         elif term == "long_term" and gain_eur > Decimal("0") and gain_inr > Decimal("0"):
             india_lt_gain_pool.append((lot, gain_inr))
-        elif gain_eur <= -min_loss_q:
+        elif gain_eur < Decimal("0") and gain_inr < Decimal("0") and gain_eur <= -min_loss_q:
             india_losses.append(
                 TaxLotCandidate(
                     platform=lot.platform,
@@ -262,7 +262,7 @@ def analyze_tax_opportunities(
             and gain_eur > Decimal("0")
         ):
             eur_watch.append(_make_near_lt_candidate(lot, gain_native, "EUR"))
-        elif gain_eur <= -min_loss_q:
+        elif gain_eur < Decimal("0") and gain_eur <= -min_loss_q:
             eur_losses.append(
                 TaxLotCandidate(
                     platform=lot.platform,
