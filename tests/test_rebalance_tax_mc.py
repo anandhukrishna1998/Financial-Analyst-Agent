@@ -1,0 +1,232 @@
+"""Tests for rebalance planner, jurisdiction-aware tax optimizer, and Monte Carlo FIRE engine."""
+
+from __future__ import annotations
+
+import math
+from decimal import Decimal
+
+import pytest
+
+from financial_analyst.quant import (
+    analyze_tax_opportunities,
+    build_rebalance_plan,
+    simulate_goals,
+)
+from financial_analyst.schemas.analysis import (
+    MonteCarloResult,
+    RebalancePlan,
+    TaxHarvestReport,
+)
+from financial_analyst.schemas.portfolio import OpenLot, RebalanceBucket
+from tests.fixtures.sangam_snapshot import build_demo_snapshot
+
+
+def test_rebalance_new_cash_and_full_schedule_sum_exact() -> None:
+    snap = build_demo_snapshot()
+
+    # Odd cash amount to exercise ROUND_DOWN + remainder allocation to largest share.
+    add_eur = Decimal("1000.33")
+    plan = build_rebalance_plan(snap, add_eur=add_eur)
+
+    assert isinstance(plan, RebalancePlan)
+    assert plan.targets_set is True
+    assert plan.total_portfolio_eur == Decimal("45000.00")
+    assert plan.add_eur == add_eur
+    assert plan.max_drift_pct == pytest.approx(15.0, abs=1e-6)
+
+    # New-cash allocations sum to add_eur to the exact cent and target underweight classes only.
+    assert sum(item.amount_eur for item in plan.new_cash_allocations) == add_eur
+    allocated_classes = {item.asset_class for item in plan.new_cash_allocations}
+    assert allocated_classes == {"debt", "gold"}
+    gold_alloc = next(a for a in plan.new_cash_allocations if a.asset_class == "gold")
+    assert "SGB" in gold_alloc.candidate_assets
+
+    # Full rebalance schedule must sum net-zero across buys and sells.
+    buys = sum(t.amount_eur for t in plan.full_rebalance_trades if t.action == "buy")
+    sells = sum(t.amount_eur for t in plan.full_rebalance_trades if t.action == "sell")
+    assert buys > Decimal("0.00")
+    assert buys == sells
+
+    # Zero new cash emits no new_cash_allocations but still returns full rebalance trades.
+    zero_cash_plan = build_rebalance_plan(snap, add_eur=Decimal("0"))
+    assert zero_cash_plan.new_cash_allocations == []
+    assert len(zero_cash_plan.full_rebalance_trades) == 4
+
+    # Three-way split of 100.00 EUR across equal underweight buckets must still sum exactly.
+    even_snap = build_demo_snapshot()
+    even_snap.rebalance.buckets = [
+        RebalanceBucket(
+            asset_class="equity",
+            current_eur=Decimal("0.00"),
+            current_pct=0.0,
+            target_pct=33.33,
+            gap_pct=-33.33,
+            shortfall_eur=Decimal("15000.00"),
+        ),
+        RebalanceBucket(
+            asset_class="debt",
+            current_eur=Decimal("0.00"),
+            current_pct=0.0,
+            target_pct=33.33,
+            gap_pct=-33.33,
+            shortfall_eur=Decimal("15000.00"),
+        ),
+        RebalanceBucket(
+            asset_class="gold",
+            current_eur=Decimal("0.00"),
+            current_pct=0.0,
+            target_pct=33.34,
+            gap_pct=-33.34,
+            shortfall_eur=Decimal("15000.00"),
+        ),
+    ]
+    split_plan = build_rebalance_plan(even_snap, add_eur=Decimal("100.00"))
+    assert sum(item.amount_eur for item in split_plan.new_cash_allocations) == Decimal("100.00")
+
+    # targets_set=False handled cleanly.
+    no_targets = build_demo_snapshot()
+    no_targets.rebalance.targets_set = False
+    empty_plan = build_rebalance_plan(no_targets, add_eur=Decimal("500.00"))
+    assert empty_plan.targets_set is False
+    assert empty_plan.new_cash_allocations == []
+    assert empty_plan.full_rebalance_trades == []
+    assert len(empty_plan.notes) >= 1
+
+
+def test_tax_optimizer_separates_india_fy_and_eur_buckets_and_flags_45d_watch() -> None:
+    snap = build_demo_snapshot()
+    # Add an India FY loss lot to verify it stays in india_fy and never cross-offsets EUR bucket.
+    snap.open_lots.append(
+        OpenLot(
+            platform="upstox",
+            asset="TCS",
+            ticker="TCS",
+            name="Tata Consultancy Services",
+            kind="stock",
+            opened="2026-08-01",
+            held_days=116,
+            quantity=Decimal("10"),
+            cost_eur=Decimal("500.00"),
+            current_value_eur=Decimal("250.00"),
+            unrealized_gain_eur=Decimal("-250.00"),
+            cost_native=Decimal("45454.55"),
+            current_value_native=Decimal("22727.27"),
+            unrealized_gain_native=Decimal("-22727.28"),
+            currency="INR",
+        )
+    )
+
+    report = analyze_tax_opportunities(snap, min_loss_eur=Decimal("100"))
+    assert isinstance(report, TaxHarvestReport)
+    assert report.as_of == snap.as_of
+    assert report.excluded_unreconciled_assets == []
+
+    # India FY LTCG gain harvesting must stay inside remaining ₹85,000 headroom (of ₹1,25,000).
+    india = report.india_fy
+    assert india.ltcg_exemption_inr == Decimal("125000.00")
+    assert india.ltcg_remaining_headroom_inr == Decimal("85000.00")
+    assert len(india.gain_harvest_candidates) >= 1
+    assert all(c.platform == "upstox" for c in india.gain_harvest_candidates)
+    assert all(c.term == "long_term" for c in india.gain_harvest_candidates)
+    total_harvest_inr = sum(
+        (c.gain_native or Decimal("0")) for c in india.gain_harvest_candidates
+    )
+    assert Decimal("0") < total_harvest_inr <= india.ltcg_remaining_headroom_inr
+    assert india.estimated_harvestable_ltcg_inr == total_harvest_inr
+
+    # India FY loss lot stays in india_fy.loss_harvest_candidates only.
+    assert [c.asset for c in india.loss_harvest_candidates] == ["TCS"]
+
+    # Profitable lot with held_days == 340 appears in near_long_term_watch.
+    watch_assets = {c.asset: c for c in india.near_long_term_watch}
+    assert "RELIANCE" in watch_assets
+    reliance_watch = watch_assets["RELIANCE"]
+    assert reliance_watch.action == "hold_for_long_term"
+    assert reliance_watch.term == "short_term"
+    assert reliance_watch.days_to_long_term is not None
+    assert 0 < reliance_watch.days_to_long_term <= 45
+
+    # EUR bucket must contain only IBKR/Binance EUR lots; TCS India loss must NOT appear here.
+    eur = report.eur_bucket
+    assert [c.asset for c in eur.loss_harvest_candidates] == ["IS3N"]
+    assert eur.total_harvestable_loss_eur == Decimal("450.00")
+
+    # Zero / negative headroom emits 0 gain-harvest trades.
+    zero_headroom_snap = build_demo_snapshot()
+    zero_headroom_snap.tax.india_fy.ltcg_remaining_headroom_inr = Decimal("0.00")
+    zero_report = analyze_tax_opportunities(zero_headroom_snap)
+    assert zero_report.india_fy.gain_harvest_candidates == []
+    assert zero_report.india_fy.estimated_harvestable_ltcg_inr == Decimal("0.00")
+
+    neg_headroom_snap = build_demo_snapshot()
+    neg_headroom_snap.tax.india_fy.ltcg_remaining_headroom_inr = Decimal("-15000.00")
+    neg_report = analyze_tax_opportunities(neg_headroom_snap)
+    assert neg_report.india_fy.gain_harvest_candidates == []
+    assert neg_report.india_fy.estimated_harvestable_ltcg_inr == Decimal("0.00")
+
+
+def test_tax_optimizer_ignores_unreconciled_holdings() -> None:
+    snap = build_demo_snapshot()
+    for holding in snap.holdings:
+        if holding.asset in ("IS3N", "INF179K01XQ0"):
+            holding.reconciliation_status = "mismatch"
+
+    report = analyze_tax_opportunities(snap, min_loss_eur=Decimal("100"))
+
+    assert set(report.excluded_unreconciled_assets) == {"IS3N", "INF179K01XQ0"}
+    assert any("unreconciled" in w.lower() for w in report.warnings)
+
+    all_flagged_assets = {
+        c.asset
+        for c in (
+            report.india_fy.gain_harvest_candidates
+            + report.india_fy.loss_harvest_candidates
+            + report.india_fy.near_long_term_watch
+            + report.eur_bucket.loss_harvest_candidates
+            + report.eur_bucket.near_long_term_watch
+        )
+    }
+    assert "IS3N" not in all_flagged_assets
+    assert "INF179K01XQ0" not in all_flagged_assets
+    assert report.eur_bucket.total_harvestable_loss_eur == Decimal("0.00")
+
+
+def test_monte_carlo_seeded_reproducibility_and_contribution_solver() -> None:
+    snap = build_demo_snapshot()
+
+    res_a = simulate_goals(snap, annual_volatility=15.0, paths=1000, seed=42)
+    res_b = simulate_goals(snap, annual_volatility=15.0, paths=1000, seed=42)
+
+    assert len(res_a) == len(snap.goals) == 2
+    assert all(isinstance(r, MonteCarloResult) for r in res_a)
+
+    for a, b in zip(res_a, res_b, strict=True):
+        assert a.goal_name == b.goal_name
+        assert a.p10_eur == b.p10_eur
+        assert a.p50_eur == b.p50_eur
+        assert a.p90_eur == b.p90_eur
+        assert a.success_probability_pct == b.success_probability_pct
+        assert a.required_monthly_contribution_80pct == b.required_monthly_contribution_80pct
+        assert a.median_reach_months == b.median_reach_months
+
+        assert 0.0 <= a.success_probability_pct <= 100.0
+        assert a.p10_eur <= a.p50_eur <= a.p90_eur
+        assert math.isfinite(a.annual_volatility_pct)
+
+    # Make first goal under-funded so solver must compute a higher contribution for >= 80%.
+    underfunded = build_demo_snapshot()
+    underfunded.goals[0].monthly_contribution_eur = Decimal("200.00")
+    underfunded_res = simulate_goals(underfunded, annual_volatility=15.0, paths=1000, seed=123)
+    fire_res = underfunded_res[0]
+    assert fire_res.success_probability_pct < 80.0
+    assert fire_res.required_monthly_contribution_80pct > Decimal("200.00")
+
+    # Re-simulating with required_monthly_contribution_80pct and the same seed must achieve >= 80%.
+    underfunded.goals[0].monthly_contribution_eur = fire_res.required_monthly_contribution_80pct
+    verified_res = simulate_goals(underfunded, annual_volatility=15.0, paths=1000, seed=123)
+    assert verified_res[0].success_probability_pct >= 80.0
+
+    # Default annual_volatility=None uses portfolio realized volatility without error.
+    auto_vol_res = simulate_goals(snap, annual_volatility=None, paths=500, seed=7)
+    assert len(auto_vol_res) == 2
+    assert all(r.annual_volatility_pct > 0.0 for r in auto_vol_res)
