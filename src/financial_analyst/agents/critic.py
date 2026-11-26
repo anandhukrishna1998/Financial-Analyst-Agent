@@ -22,6 +22,8 @@ from financial_analyst.schemas.portfolio import PortfolioSnapshot
 _CENT = Decimal("0.01")
 _NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])(-?\d[\d,]*(?:\.\d+)?)(%?)")
 _ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_TABLE_SEP_RE = re.compile(r"^\|\s*[-:]+(?:\s*\|\s*[-:]+)*\s*\|?$")
+_TABLE_LAST_COL_RE = re.compile(r"^-?\d+(?:\.\d+)?%?$")
 _DISCLOSURE_WORDS = (
     "incomplete",
     "unreconciled",
@@ -175,6 +177,33 @@ def _has_incomplete_flags(
     return reasons
 
 
+def _validate_markdown_tables(answer_text: str) -> list[str]:
+    """Verify markdown table data rows end with a clean numeric cell for Answer.svelte."""
+    issues: list[str] = []
+    lines = answer_text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if stripped.startswith("|") and idx + 1 < len(lines):
+            sep_line = lines[idx + 1].strip()
+            if _TABLE_SEP_RE.match(sep_line):
+                row_idx = idx + 2
+                while row_idx < len(lines) and lines[row_idx].strip().startswith("|"):
+                    row_line = lines[row_idx].strip()
+                    cells = [cell.strip() for cell in row_line.strip("|").split("|")]
+                    if len(cells) >= 2 and not _TABLE_LAST_COL_RE.match(cells[-1]):
+                        issues.append(
+                            f"Markdown table row ends with non-numeric cell {cells[-1]!r}; "
+                            "last column must be plain numeric."
+                        )
+                        break
+                    row_idx += 1
+                idx = row_idx
+                continue
+        idx += 1
+    return issues
+
+
 def validate_grounding(
     answer_text: str,
     snapshot: PortfolioSnapshot,
@@ -202,6 +231,8 @@ def validate_grounding(
                 "Missing incomplete/unreconciled disclosure for: "
                 + "; ".join(incomplete_reasons)
             )
+
+    issues.extend(_validate_markdown_tables(answer_text))
 
     # Strip ISO dates before checking numeric claims so YYYY-MM-DD tokens don't false-trigger.
     scrubbed = _ISO_DATE_RE.sub(" ", answer_text)

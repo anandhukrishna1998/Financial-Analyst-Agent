@@ -24,6 +24,24 @@ from financial_analyst.quant import (
 from financial_analyst.schemas.advisory import ToolTrace
 from financial_analyst.schemas.portfolio import PortfolioSnapshot
 
+_START_MARKER = "[UNTRUSTED_EXTERNAL_TEXT]"
+_END_MARKER = "[/UNTRUSTED_EXTERNAL_TEXT]"
+
+
+def _normalize_untrusted_snippet(raw_snippet: str, *, marked_untrusted: bool) -> str:
+    """Ensure untrusted snippet is sanitized and cleanly framed without marker spoofing."""
+    trimmed = raw_snippet.strip()
+    if (
+        marked_untrusted
+        and trimmed.startswith(_START_MARKER)
+        and trimmed.endswith(_END_MARKER)
+    ):
+        inner = trimmed[len(_START_MARKER) : -len(_END_MARKER)].strip()
+        if _START_MARKER not in inner and _END_MARKER not in inner:
+            return sanitize_untrusted_text(inner, wrap=True)
+    return sanitize_untrusted_text(trimmed, wrap=True)
+
+
 _SPECIALIST_MAP: dict[IntentKind, list[str]] = {
     "quick_qa": [],
     "portfolio_health": ["portfolio_quant"],
@@ -435,13 +453,18 @@ class MarketMacroAgent:
         for query in queries:
             raw_results = self._web_tool.search_news(query, max_results=2)
             for item in raw_results:
-                snippet = str(item.get("snippet") or "")
-                if "[UNTRUSTED_EXTERNAL_TEXT]" not in snippet:
-                    snippet = sanitize_untrusted_text(snippet, wrap=True)
+                raw_snippet = str(item.get("snippet") or "")
+                snippet = _normalize_untrusted_snippet(
+                    raw_snippet,
+                    marked_untrusted=bool(item.get("untrusted")),
+                )
                 news_items.append(
                     {
                         "query": query,
-                        "title": sanitize_untrusted_text(str(item.get("title") or ""), wrap=False),
+                        "title": sanitize_untrusted_text(
+                            str(item.get("title") or ""),
+                            wrap=True,
+                        ),
                         "url": str(item.get("url") or ""),
                         "snippet": snippet,
                         "source": str(item.get("source") or ""),
