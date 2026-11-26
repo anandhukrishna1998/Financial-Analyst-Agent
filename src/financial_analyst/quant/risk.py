@@ -303,12 +303,26 @@ def analyze_risk(
 
     holding_returns: dict[str, pd.Series] = {}
     all_returns: dict[str, pd.Series] = {}
+    matched_history_keys: set[str] = set()
 
     for holding in snapshot.holdings:
         asset_key = holding.asset
         if asset_key in holding_returns or asset_key in insufficient_history_assets:
             continue
-        raw_points = merged_history.get(asset_key) or merged_history.get(holding.ticker) or []
+        if merged_history.get(asset_key):
+            matched_key: str | None = asset_key
+            raw_points = merged_history[asset_key]
+        elif merged_history.get(holding.ticker):
+            matched_key = holding.ticker
+            raw_points = merged_history[holding.ticker]
+        else:
+            matched_key = None
+            raw_points = []
+
+        matched_history_keys.add(asset_key)
+        if matched_key is not None:
+            matched_history_keys.add(matched_key)
+
         ret_series = _daily_returns_series(raw_points)
         if len(ret_series) < 2 or float(ret_series.std(ddof=1)) <= _EPS:
             _append_unique(insufficient_history_assets, asset_key)
@@ -318,7 +332,7 @@ def analyze_risk(
             all_returns[asset_key] = ret_series
 
     for key, raw_points in merged_history.items():
-        if key in all_returns or key in insufficient_history_assets:
+        if key in matched_history_keys or key in all_returns or key in insufficient_history_assets:
             continue
         ret_series = _daily_returns_series(raw_points)
         if len(ret_series) >= 2 and float(ret_series.std(ddof=1)) > _EPS:

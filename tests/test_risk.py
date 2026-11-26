@@ -170,3 +170,25 @@ def test_analyze_risk_merges_extra_series_and_handles_empty_snapshot() -> None:
     assert empty_metrics.sharpe_ratio is None
     assert any("insufficient_price_history" in note for note in empty_metrics.notes)
     assert compute_movers(empty_snap) == []
+
+
+def test_ticker_fallback_does_not_duplicate_correlation_matrix_entries() -> None:
+    snap = build_demo_snapshot()
+    # Rename holding.asset while keeping price_history keyed by holding.ticker.
+    for holding in snap.holdings:
+        if holding.ticker == "VWCE":
+            holding.asset = "VANGUARD_ALL_WORLD"
+        elif holding.ticker == "IS3N":
+            holding.asset = "ISHARES_EM"
+
+    # Also ensure an insufficient ticker-keyed fallback is not duplicated in correlation_matrix.
+    snap.price_history["IS3N"] = snap.price_history["IS3N"][-1:]
+
+    metrics = analyze_risk(snap)
+
+    expected_valid = {h.asset for h in snap.holdings if h.asset != "ISHARES_EM"}
+    assert set(metrics.correlation_matrix.keys()) == expected_valid
+    assert "VWCE" not in metrics.correlation_matrix
+    assert "IS3N" not in metrics.correlation_matrix
+    assert "ISHARES_EM" in metrics.insufficient_history_assets
+
