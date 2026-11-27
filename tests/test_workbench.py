@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 import pytest
 
-from financial_analyst.connectors import build_demo_snapshot
+from financial_analyst.connectors import MarketDataTool, WebResearchTool, build_demo_snapshot
 from financial_analyst.llm.router import FakeLLM
 from financial_analyst.schemas.advisory import AdvisoryBrief, AskResponse
 from financial_analyst.schemas.analysis import (
@@ -21,6 +21,55 @@ from financial_analyst.schemas.analysis import (
     RiskMetrics,
     TaxHarvestReport,
 )
+
+
+@pytest.fixture(autouse=True)
+def _mock_offline_connectors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent real network calls to Yahoo Finance and DuckDuckGo during workbench tests."""
+    monkeypatch.setattr(
+        MarketDataTool,
+        "fetch_quote_and_fundamentals",
+        lambda self, symbol: {
+            "symbol": symbol,
+            "short_name": f"{symbol} Mock",
+            "currency": "EUR",
+            "price": 120.0,
+            "source": "yfinance",
+            "cached": False,
+        },
+    )
+    monkeypatch.setattr(
+        MarketDataTool,
+        "fetch_history",
+        lambda self, symbol, period="1mo", **kwargs: [],
+    )
+    monkeypatch.setattr(
+        WebResearchTool,
+        "search_news",
+        lambda self, query, max_results=5: [
+            {
+                "title": "Offline mock headline",
+                "url": "https://example.com/mock",
+                "snippet": (
+                    "[UNTRUSTED_EXTERNAL_TEXT] Mock news summary. [/UNTRUSTED_EXTERNAL_TEXT]"
+                ),
+                "source": "MockNews",
+                "date": "2026-11-25",
+                "untrusted": True,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        WebResearchTool,
+        "search_web",
+        lambda self, query, max_results=5: [],
+    )
+
+    def _no_network(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Real network connector must not be called in workbench tests")
+
+    monkeypatch.setattr("yfinance.Ticker", _no_network)
+    monkeypatch.setattr("duckduckgo_search.DDGS", _no_network)
 
 
 def test_playground_imports_cleanly_without_phidata_or_legacy_sanitization() -> None:
@@ -148,3 +197,95 @@ def test_execute_workbench_chat_local_and_remote_modes(
     assert captured["headers"].get("x-llm-provider") == "google"
     assert "BRK.B" in captured["body"]["question"]
     assert secret_key not in remote_resp.model_dump_json()
+
+
+def test_render_executive_tab_handles_empty_recommendations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_render_executive_tab skips st.dataframe when brief.recommendations is empty."""
+    import streamlit as st
+
+    import playground
+
+    snapshot = build_demo_snapshot()
+    data = playground.prepare_dashboard_data(snapshot, add_eur=Decimal("0.00"), seed=42)
+    empty_brief = data.brief.model_copy(update={"recommendations": []})
+    empty_data = playground.DashboardData(
+        snapshot=data.snapshot,
+        risk=data.risk,
+        movers=data.movers,
+        rebalance=data.rebalance,
+        tax=data.tax,
+        monte_carlo=data.monte_carlo,
+        brief=empty_brief,
+    )
+
+    class _DummyCol:
+        def __enter__(self) -> _DummyCol:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def metric(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    dataframe_calls: list[Any] = []
+    monkeypatch.setattr(st, "subheader", lambda *a, **kw: None)
+    monkeypatch.setattr(st, "caption", lambda *a, **kw: None)
+    monkeypatch.setattr(st, "columns", lambda n: [_DummyCol() for _ in range(n)])
+    monkeypatch.setattr(st, "markdown", lambda *a, **kw: None)
+    monkeypatch.setattr(st, "plotly_chart", lambda *a, **kw: None)
+    monkeypatch.setattr(st, "warning", lambda *a, **kw: None)
+    monkeypatch.setattr(st, "info", lambda *a, **kw: None)
+    monkeypatch.setattr(st, "dataframe", lambda df, **kw: dataframe_calls.append(df))
+
+    playground._render_executive_tab(empty_data)
+    # Only the 7-Day Movers dataframe is rendered; empty recommendations dataframe is skipped.
+    assert len(dataframe_calls) == 1
+    assert "Asset" in dataframe_calls[0].columns
+
+
+def test_render_chat_tab_scrubs_api_key_from_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_render_chat_tab scrubs api_key_input before passing exceptions to st.error."""
+    import streamlit as st
+
+    import playground
+
+    secret = "sk-workbench-secret-999"
+    errors: list[str] = []
+
+    class _DummyCtx:
+        def __enter__(self) -> _DummyCtx:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    monkeypatch.setattr(st, "subheader", lambda *a, **kw: None)
+    monkeypatch.setattr(st, "selectbox", lambda *a, **kw: "ask")
+    monkeypatch.setattr(st, "session_state", {"workbench_chat_history": []})
+    monkeypatch.setattr(st, "chat_message", lambda role: _DummyCtx())
+    monkeypatch.setattr(st, "chat_input", lambda *a, **kw: "Analyze portfolio")
+    monkeypatch.setattr(st, "markdown", lambda *a, **kw: None)
+    monkeypatch.setattr(st, "spinner", lambda *a, **kw: _DummyCtx())
+    monkeypatch.setattr(st, "error", lambda msg: errors.append(str(msg)))
+
+    def _boom(**kwargs: Any) -> Any:
+        raise RuntimeError(f"upstream rejected {secret}")
+
+    monkeypatch.setattr(playground, "execute_workbench_chat", _boom)
+
+    playground._render_chat_tab(
+        snapshot=build_demo_snapshot(),
+        add_eur=Decimal("0.00"),
+        analyst_api_url="",
+        provider_choice="openai",
+        api_key_input=secret,
+    )
+
+    assert len(errors) == 1
+    assert secret not in errors[0]
+    assert "[REDACTED]" in errors[0]

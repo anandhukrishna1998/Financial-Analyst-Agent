@@ -29,22 +29,29 @@ def _lot_term(held_days: int) -> Literal["short_term", "long_term"]:
     return "long_term" if held_days > _LONG_TERM_THRESHOLD_DAYS else "short_term"
 
 
-def _resolve_native_gain(lot: OpenLot, snapshot: PortfolioSnapshot) -> Decimal:
-    """Resolve lot unrealized gain in its native currency (INR/EUR)."""
+def _resolve_native_gain(lot: OpenLot, snapshot: PortfolioSnapshot) -> Decimal | None:
+    """Resolve lot unrealized gain in its native currency (INR/EUR), or None if FX missing."""
     if lot.unrealized_gain_native is not None:
         return lot.unrealized_gain_native.quantize(_CENT)
-    currency = lot.currency.upper()
+    currency = lot.currency.strip().upper()
     if currency == "EUR":
         return lot.unrealized_gain_eur.quantize(_CENT)
+    if not currency:
+        return None
     fx_rate = snapshot.fx.get(currency)
+    if fx_rate is None:
+        for fx_key, candidate in snapshot.fx.items():
+            if fx_key.strip().upper() == currency:
+                fx_rate = candidate
+                break
     if fx_rate is not None and fx_rate.eur > Decimal("0"):
         return (lot.unrealized_gain_eur / fx_rate.eur).quantize(_CENT)
-    return lot.unrealized_gain_eur.quantize(_CENT)
+    return None
 
 
 def _make_near_lt_candidate(
     lot: OpenLot,
-    gain_native: Decimal,
+    gain_native: Decimal | None,
     jurisdiction_label: str,
 ) -> TaxLotCandidate:
     """Create a hold_for_long_term watch entry for a profitable lot within 45d of >365d."""
@@ -82,7 +89,7 @@ def analyze_tax_opportunities(
     excluded_unreconciled_assets: list[str] = []
 
     for holding in snapshot.holdings:
-        if holding.reconciliation_status != "ok":
+        if holding.reconciliation_status != "ok" or holding.cost_status != "ok":
             _append_unique(excluded_unreconciled_assets, holding.asset)
 
     for asset in snapshot.tax.unreconciled_assets:
@@ -90,7 +97,7 @@ def analyze_tax_opportunities(
 
     if excluded_unreconciled_assets:
         warnings.append(
-            "Excluded unreconciled asset(s) from tax harvesting: "
+            "Excluded unreconciled or incomplete-cost-basis asset(s) from tax harvesting: "
             + ", ".join(excluded_unreconciled_assets)
             + "."
         )
@@ -123,6 +130,19 @@ def analyze_tax_opportunities(
         term = _lot_term(lot.held_days)
         gain_eur = lot.unrealized_gain_eur.quantize(_CENT)
         gain_inr = _resolve_native_gain(lot, snapshot)
+        if gain_inr is None:
+            ccy_label = lot.currency.strip().upper() or "INR"
+            _append_unique(
+                india_notes,
+                f"Skipped India FY lot {lot.asset} ({lot.opened}): "
+                f"native INR unrealized gain and {ccy_label} FX rate unavailable.",
+            )
+            _append_unique(
+                warnings,
+                f"Skipped Upstox lot {lot.asset} ({lot.opened}): "
+                f"native INR cost/gain and {ccy_label} FX rate unavailable.",
+            )
+            continue
 
         if (
             _NEAR_LT_MIN_DAYS <= lot.held_days <= _LONG_TERM_THRESHOLD_DAYS

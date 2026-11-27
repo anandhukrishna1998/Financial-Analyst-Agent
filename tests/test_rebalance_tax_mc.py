@@ -299,3 +299,110 @@ def test_monte_carlo_extreme_target_short_horizon_terminates_cleanly() -> None:
     snap.goals[0].monthly_contribution_eur = res.required_monthly_contribution_80pct
     verified = simulate_goals(snap, annual_volatility=15.0, paths=200, seed=99)
     assert verified[0].success_probability_pct >= 80.0
+
+
+def test_rebalance_sell_tax_note_ignores_unreconciled_and_incomplete_cost_holdings() -> None:
+    snap = build_demo_snapshot()
+    # Mark both crypto holdings (overweight class -> sell trade) as incomplete/unreconciled.
+    for holding in snap.holdings:
+        if holding.asset == "BTC":
+            holding.reconciliation_status = "mismatch"
+        elif holding.asset == "ETH":
+            holding.cost_status = "missing"
+
+    plan = build_rebalance_plan(snap)
+    crypto_sell = next(
+        t for t in plan.full_rebalance_trades if t.asset_class == "crypto" and t.action == "sell"
+    )
+    assert crypto_sell.tax_note is not None
+    assert "Check holding periods" not in crypto_sell.tax_note
+    assert "incomplete" in crypto_sell.tax_note.lower()
+
+    # In equity class, mark positive-gain holdings incomplete so only IS3N (-450 loss) is valid.
+    snap2 = build_demo_snapshot()
+    for holding in snap2.holdings:
+        if holding.asset_class == "equity" and (holding.gain_eur or Decimal("0")) > Decimal("0"):
+            holding.cost_status = "missing"
+
+    plan2 = build_rebalance_plan(snap2)
+    eq_sell = next(
+        t for t in plan2.full_rebalance_trades if t.asset_class == "equity" and t.action == "sell"
+    )
+    assert eq_sell.tax_note is not None
+    # Must not claim both gains and losses exist when all gain holdings have incomplete cost_status.
+    assert "Prefer tax-loss or LTCG-headroom lots" not in eq_sell.tax_note
+    assert "incomplete" in eq_sell.tax_note.lower()
+
+
+def test_tax_optimizer_ignores_missing_cost_status_holdings() -> None:
+    snap = build_demo_snapshot()
+    for holding in snap.holdings:
+        if holding.asset == "IS3N":
+            holding.cost_status = "missing"
+        elif holding.asset == "INF179K01XQ0":
+            holding.cost_status = "partial"
+
+    report = analyze_tax_opportunities(snap, min_loss_eur=Decimal("100"))
+    assert set(report.excluded_unreconciled_assets) == {"IS3N", "INF179K01XQ0"}
+    assert report.eur_bucket.total_harvestable_loss_eur == Decimal("0.00")
+    flagged = {
+        c.asset
+        for c in (
+            report.india_fy.gain_harvest_candidates
+            + report.india_fy.loss_harvest_candidates
+            + report.india_fy.near_long_term_watch
+            + report.eur_bucket.loss_harvest_candidates
+            + report.eur_bucket.near_long_term_watch
+        )
+    }
+    assert "IS3N" not in flagged
+    assert "INF179K01XQ0" not in flagged
+
+
+def test_tax_optimizer_skips_upstox_lot_when_native_gain_and_fx_missing() -> None:
+    snap = build_demo_snapshot()
+    snap.fx.pop("INR", None)
+    for lot in snap.open_lots:
+        if lot.platform.lower() == "upstox":
+            lot.unrealized_gain_native = None
+
+    # Also add an Upstox loss lot with missing native gain & missing INR FX.
+    snap.open_lots.append(
+        OpenLot(
+            platform="upstox",
+            asset="TCS",
+            ticker="TCS",
+            name="Tata Consultancy Services",
+            kind="stock",
+            opened="2026-08-01",
+            held_days=116,
+            quantity=Decimal("10"),
+            cost_eur=Decimal("500.00"),
+            current_value_eur=Decimal("250.00"),
+            unrealized_gain_eur=Decimal("-250.00"),
+            unrealized_gain_native=None,
+            currency="INR",
+        )
+    )
+
+    report = analyze_tax_opportunities(snap, min_loss_eur=Decimal("100"))
+    assert report.india_fy.gain_harvest_candidates == []
+    assert report.india_fy.loss_harvest_candidates == []
+    assert report.india_fy.near_long_term_watch == []
+    assert report.india_fy.estimated_harvestable_ltcg_inr == Decimal("0.00")
+    assert any("fx" in n.lower() or "inr" in n.lower() for n in report.india_fy.notes)
+    assert any("fx" in w.lower() or "inr" in w.lower() for w in report.warnings)
+
+    # Case-insensitive FX lookup works when snapshot.fx uses lowercase key and lot has whitespace.
+    case_snap = build_demo_snapshot()
+    inr_rate = case_snap.fx.pop("INR")
+    case_snap.fx = {"inr": inr_rate}
+    for lot in case_snap.open_lots:
+        if lot.platform.lower() == "upstox":
+            lot.unrealized_gain_native = None
+            lot.currency = " inr "
+
+    case_report = analyze_tax_opportunities(case_snap, min_loss_eur=Decimal("100"))
+    assert len(case_report.india_fy.gain_harvest_candidates) >= 1
+    assert case_report.india_fy.estimated_harvestable_ltcg_inr > Decimal("1000.00")
+

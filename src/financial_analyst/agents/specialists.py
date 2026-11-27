@@ -460,7 +460,7 @@ class MarketMacroAgent:
                 )
                 news_items.append(
                     {
-                        "query": query,
+                        "query": sanitize_untrusted_text(query, max_chars=200, wrap=True),
                         "title": sanitize_untrusted_text(
                             str(item.get("title") or ""),
                             wrap=True,

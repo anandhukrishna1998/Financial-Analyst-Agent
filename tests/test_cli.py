@@ -10,9 +10,58 @@ import pytest
 
 import financial_agent
 from financial_analyst import cli
-from financial_analyst.connectors import build_demo_snapshot
+from financial_analyst.connectors import MarketDataTool, WebResearchTool, build_demo_snapshot
 from financial_analyst.schemas.advisory import AdvisoryBrief, AskResponse
 from financial_analyst.schemas.analysis import FullQuantAnalysis
+
+
+@pytest.fixture(autouse=True)
+def _mock_offline_connectors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent real network calls to Yahoo Finance and DuckDuckGo during CLI tests."""
+    monkeypatch.setattr(
+        MarketDataTool,
+        "fetch_quote_and_fundamentals",
+        lambda self, symbol: {
+            "symbol": symbol,
+            "short_name": f"{symbol} Mock",
+            "currency": "EUR",
+            "price": 120.0,
+            "source": "yfinance",
+            "cached": False,
+        },
+    )
+    monkeypatch.setattr(
+        MarketDataTool,
+        "fetch_history",
+        lambda self, symbol, period="1mo", **kwargs: [],
+    )
+    monkeypatch.setattr(
+        WebResearchTool,
+        "search_news",
+        lambda self, query, max_results=5: [
+            {
+                "title": "Offline mock headline",
+                "url": "https://example.com/mock",
+                "snippet": (
+                    "[UNTRUSTED_EXTERNAL_TEXT] Mock news summary. [/UNTRUSTED_EXTERNAL_TEXT]"
+                ),
+                "source": "MockNews",
+                "date": "2026-11-25",
+                "untrusted": True,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        WebResearchTool,
+        "search_web",
+        lambda self, query, max_results=5: [],
+    )
+
+    def _no_network(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("Real network connector must not be called in CLI tests")
+
+    monkeypatch.setattr("yfinance.Ticker", _no_network)
+    monkeypatch.setattr("duckduckgo_search.DDGS", _no_network)
 
 
 def _write_demo_snapshot(tmp_path: Path) -> Path:
@@ -115,3 +164,22 @@ def test_financial_agent_wrapper_has_no_phidata_and_runs_demo(
     assert code == 0
     out = capsys.readouterr().out
     assert "Executive Summary" in out
+
+
+def test_cli_handles_oserror_when_snapshot_is_directory_or_unreadable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--snapshot raising OSError (e.g. PermissionError) returns clean exit code 2."""
+    snap_file = _write_demo_snapshot(tmp_path)
+    monkeypatch.setenv("ANALYST_PROVIDER", "fake")
+    monkeypatch.setattr(
+        cli,
+        "load_snapshot_from_file",
+        lambda path: (_ for _ in ()).throw(PermissionError("permission denied")),
+    )
+    code = cli.main(["ask", "What is my net worth?", "--snapshot", str(snap_file)])
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "Error:" in err

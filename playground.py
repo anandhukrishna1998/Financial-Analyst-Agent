@@ -17,6 +17,7 @@ import streamlit as st
 
 from financial_analyst.agents.critic import build_advisory_brief, convert_eur_to_display
 from financial_analyst.agents.graph import run_analysis
+from financial_analyst.api.routes import scrub_secrets
 from financial_analyst.config import ProviderName, Settings
 from financial_analyst.connectors import (
     build_demo_snapshot,
@@ -384,7 +385,10 @@ def _render_executive_tab(data: DashboardData) -> None:
         }
         for r in brief.recommendations
     ]
-    st.dataframe(pd.DataFrame(rec_rows), use_container_width=True, hide_index=True)
+    if rec_rows:
+        st.dataframe(pd.DataFrame(rec_rows), use_container_width=True, hide_index=True)
+    else:
+        st.caption("No committee recommendations available for this snapshot.")
 
     if data.movers:
         st.markdown("### 7-Day Movers")
@@ -660,7 +664,8 @@ def _render_chat_tab(
                     fake_llm=fake_llm,
                 )
             except Exception as exc:
-                st.error(f"Analysis failed: {exc}")
+                safe_err = scrub_secrets(str(exc), api_key_input)
+                st.error(f"Analysis failed: {safe_err}")
                 return
 
         st.markdown(response.answer)

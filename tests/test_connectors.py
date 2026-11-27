@@ -137,6 +137,16 @@ def test_resolve_yahoo_symbol_maps_upstox_binance_ibkr_and_skips_indian_mf_isin(
     assert resolve_yahoo_symbol("RELIANCE.BO", "upstox", "INR", "stock") == "RELIANCE.BO"
 
 
+def test_resolve_yahoo_symbol_handles_hyphenated_nse_tickers() -> None:
+    assert resolve_yahoo_symbol("BAJAJ-AUTO", "upstox", "INR", "stock") == "BAJAJ-AUTO.NS"
+    assert resolve_yahoo_symbol("M&MFIN", "upstox", "INR", "equity") == "M&MFIN.NS"
+    assert resolve_yahoo_symbol("BAJAJ-AUTO", "ibkr", "INR", "stock") == "BAJAJ-AUTO.NS"
+    assert resolve_yahoo_symbol("BAJAJ-AUTO.BO", "upstox", "INR", "stock") == "BAJAJ-AUTO.BO"
+    assert resolve_yahoo_symbol("BRK-B", "ibkr", "USD", "stock") == "BRK-B"
+    assert resolve_yahoo_symbol("BTC-EUR", "binance", "EUR", "crypto") == "BTC-EUR"
+    assert resolve_yahoo_symbol("BTC", "binance", "INR", "crypto") == "BTC-INR"
+
+
 def test_market_data_tool_caches_and_handles_offline_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

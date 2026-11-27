@@ -62,12 +62,13 @@ def resolve_yahoo_symbol(
     if (
         raw.startswith("^")
         or "=" in raw
-        or "-" in raw
         or _YAHOO_EXCHANGE_SUFFIX_RE.search(raw) is not None
     ):
         return raw
 
     if platform == "binance" or kind_norm == "crypto":
+        if "-" in raw:
+            return raw
         quote = curr if curr in _CRYPTO_QUOTES else "EUR"
         return f"{raw}-{quote}"
 
@@ -75,6 +76,9 @@ def resolve_yahoo_symbol(
         if kind_norm in _EQUITY_KINDS:
             return f"{raw}.NS"
         return None
+
+    if "-" in raw:
+        return raw
 
     if raw in _UCITS_SYMBOL_MAP:
         return _UCITS_SYMBOL_MAP[raw]

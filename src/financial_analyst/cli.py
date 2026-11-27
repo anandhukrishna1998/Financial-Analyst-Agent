@@ -229,7 +229,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         add_eur = _parse_non_negative_decimal(args.add_eur)
         snapshot = _load_snapshot(args.snapshot)
-    except (ValueError, FileNotFoundError) as exc:
+    except (ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 

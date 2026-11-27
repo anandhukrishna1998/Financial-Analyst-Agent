@@ -58,12 +58,20 @@ def _candidate_assets_by_class(holdings: list[Holding]) -> dict[str, list[str]]:
 def _build_sell_tax_note(holdings: list[Holding], asset_class: str) -> str:
     """Summarize tax considerations for selling an overweight asset class."""
     cls_holdings = [h for h in holdings if h.asset_class.strip().lower() == asset_class.lower()]
+    reconciled_holdings = [
+        h for h in cls_holdings if h.reconciliation_status == "ok" and h.cost_status == "ok"
+    ]
+    has_incomplete = len(reconciled_holdings) < len(cls_holdings)
     has_inr = any(
         h.currency.upper() == "INR" or h.platform_code.lower() == "upstox"
         for h in cls_holdings
     )
-    has_gain = any(h.gain_eur is not None and h.gain_eur > Decimal("0") for h in cls_holdings)
-    has_loss = any(h.gain_eur is not None and h.gain_eur < Decimal("0") for h in cls_holdings)
+    has_gain = any(
+        h.gain_eur is not None and h.gain_eur > Decimal("0") for h in reconciled_holdings
+    )
+    has_loss = any(
+        h.gain_eur is not None and h.gain_eur < Decimal("0") for h in reconciled_holdings
+    )
 
     parts: list[str] = ["Selling realizes capital gains/losses."]
     if has_inr:
@@ -75,6 +83,11 @@ def _build_sell_tax_note(holdings: list[Holding], asset_class: str) -> str:
     elif has_loss:
         parts.append(
             "Consider harvesting loss lots to offset realized gains in the same jurisdiction."
+        )
+    if has_incomplete:
+        parts.append(
+            "Some holdings have incomplete cost basis or unreconciled history; "
+            "verify tax lots before realizing gains/losses."
         )
     return " ".join(parts)
 
