@@ -60,6 +60,20 @@ class FxRate(BaseModel):
     source: str | None = None
 
 
+def lookup_fx_rate(fx_rates: dict[str, FxRate], currency: str | None) -> FxRate | None:
+    """Case-insensitive FX rate lookup against a snapshot ``fx`` mapping."""
+    ccy = (currency or "").strip().upper()
+    if not ccy or not fx_rates:
+        return None
+    direct = fx_rates.get(ccy)
+    if direct is not None:
+        return direct
+    for key, rate in fx_rates.items():
+        if key.strip().upper() == ccy:
+            return rate
+    return None
+
+
 class AllocationBucket(BaseModel):
     """Named allocation slice in canonical EUR."""
 
@@ -400,4 +414,5 @@ __all__ = [
     "SipItem",
     "TaxReportSummary",
     "TransactionItem",
+    "lookup_fx_rate",
 ]

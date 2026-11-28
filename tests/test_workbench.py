@@ -143,9 +143,7 @@ def test_prepare_dashboard_data_computes_all_quant_and_brief_panels() -> None:
     assert data.brief.recommendations
 
 
-def test_execute_workbench_chat_local_and_remote_modes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_execute_workbench_chat_local_and_remote_modes() -> None:
     """Workbench chat supports local FakeLLM and remote ANALYST_API_URL without key leaks."""
     import playground
 
@@ -289,3 +287,40 @@ def test_render_chat_tab_scrubs_api_key_from_error(
     assert len(errors) == 1
     assert secret not in errors[0]
     assert "[REDACTED]" in errors[0]
+
+
+def test_workbench_pairs_role_history_validates_api_url_and_runs_apptest() -> None:
+    """Workbench pairs role-history into Q&A tuples, validates API URLs, and renders via AppTest."""
+    from streamlit.testing.v1 import AppTest
+
+    import playground
+
+    snapshot = build_demo_snapshot()
+    fake = FakeLLM(["As of 2026-11-25, total is 45000.00 EUR."])
+    playground.execute_workbench_chat(
+        snapshot=snapshot,
+        question="What about VWCE?",
+        history=[
+            ("user", "What is my net worth?"),
+            ("assistant", "45000.00 EUR."),
+        ],
+        provider_override="fake",
+        fake_llm=fake,
+    )
+    sent_messages = fake.calls[-1]["messages"]
+    assert sent_messages[0] == {"role": "user", "content": "What is my net worth?"}
+    assert sent_messages[1] == {"role": "assistant", "content": "45000.00 EUR."}
+
+    with pytest.raises(ValueError, match="credentials"):
+        playground.execute_workbench_chat(
+            snapshot=snapshot,
+            question="Check portfolio",
+            analyst_api_url="http://user:pass@127.0.0.1:8001",
+            provider_override="fake",
+            fake_llm=fake,
+        )
+
+    at = AppTest.from_file(playground.__file__).run(timeout=30)
+    assert not at.exception
+    assert len(at.tabs) == 5
+

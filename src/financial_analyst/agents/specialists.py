@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from decimal import Decimal
 from typing import Any, Literal
@@ -53,6 +54,36 @@ _SPECIALIST_MAP: dict[IntentKind, list[str]] = {
 }
 
 
+_FULL_COMMITTEE_RE = re.compile(
+    r"\b(?:analyze my portfolio|suggest improvements|full review|committee|comprehensive|"
+    r"overall review|everything)\b",
+    re.IGNORECASE,
+)
+_RISK_KW_RE = re.compile(
+    r"\b(?:risks?|sharpe|sortino|volatility|drawdowns?|c?var|correlations?|concentration|"
+    r"hhi|overlaps?|x-?ray|lookthrough|diversif\w*|movers?|health)\b",
+    re.IGNORECASE,
+)
+_REBAL_TAX_KW_RE = re.compile(
+    r"\b(?:rebalanc\w*|tax(?:es|ation|able)?|harvest\w*|ltcg|stcg|fifo|drift|"
+    r"target allocation|sips?)\b",
+    re.IGNORECASE,
+)
+_GOAL_KW_RE = re.compile(
+    r"\b(?:fire|goals?|retir\w*|monte carlo|down payment|corpus|projections?|on track)\b",
+    re.IGNORECASE,
+)
+_MARKET_KW_RE = re.compile(
+    r"\b(?:news|macro|outlook|markets?|deep dive|valuations?|p/e|pe ratio|fundamentals)\b",
+    re.IGNORECASE,
+)
+_QUICK_QA_RE = re.compile(
+    r"\b(?:net worth|total portfolio|total value|how much|cash|list my holdings|"
+    r"what do i hold|what are my holdings|breakdown|platforms?)\b",
+    re.IGNORECASE,
+)
+
+
 def classify_intent(question: str, mode: Literal["ask", "brief", "audit"]) -> IntentKind:
     """Classify user query and mode into an orchestration intent."""
     if mode == "brief":
@@ -60,84 +91,14 @@ def classify_intent(question: str, mode: Literal["ask", "brief", "audit"]) -> In
     if mode == "audit":
         return "full_committee"
 
-    q = question.strip().lower()
-    if any(
-        phrase in q
-        for phrase in (
-            "analyze my portfolio",
-            "suggest improvements",
-            "full review",
-            "committee",
-            "comprehensive",
-            "overall review",
-            "everything",
-        )
-    ):
+    q = question.strip()
+    if _FULL_COMMITTEE_RE.search(q):
         return "full_committee"
 
-    has_risk_kw = any(
-        kw in q
-        for kw in (
-            "risk",
-            "sharpe",
-            "sortino",
-            "volatility",
-            "drawdown",
-            "var",
-            "cvar",
-            "correlation",
-            "concentration",
-            "hhi",
-            "overlap",
-            "xray",
-            "x-ray",
-            "lookthrough",
-            "diversif",
-            "mover",
-            "health",
-        )
-    )
-    has_rebal_tax_kw = any(
-        kw in q
-        for kw in (
-            "rebalance",
-            "tax",
-            "harvest",
-            "ltcg",
-            "stcg",
-            "fifo",
-            "drift",
-            "target allocation",
-            "sip",
-        )
-    )
-    has_goal_kw = any(
-        kw in q
-        for kw in (
-            "fire",
-            "goal",
-            "retire",
-            "monte carlo",
-            "down payment",
-            "corpus",
-            "projection",
-            "on track",
-        )
-    )
-    has_market_kw = any(
-        kw in q
-        for kw in (
-            "news",
-            "macro",
-            "outlook",
-            "market",
-            "deep dive",
-            "valuation",
-            "p/e",
-            "pe ratio",
-            "fundamentals",
-        )
-    )
+    has_risk_kw = _RISK_KW_RE.search(q) is not None
+    has_rebal_tax_kw = _REBAL_TAX_KW_RE.search(q) is not None
+    has_goal_kw = _GOAL_KW_RE.search(q) is not None
+    has_market_kw = _MARKET_KW_RE.search(q) is not None
 
     matched_domains = sum([has_risk_kw, has_rebal_tax_kw, has_goal_kw, has_market_kw])
     if matched_domains >= 2:
@@ -151,21 +112,7 @@ def classify_intent(question: str, mode: Literal["ask", "brief", "audit"]) -> In
     if has_risk_kw:
         return "portfolio_health"
 
-    if any(
-        phrase in q
-        for phrase in (
-            "net worth",
-            "total portfolio",
-            "total value",
-            "how much",
-            "cash",
-            "list my holdings",
-            "what do i hold",
-            "what are my holdings",
-            "breakdown",
-            "platform",
-        )
-    ):
+    if _QUICK_QA_RE.search(q):
         return "quick_qa"
 
     return "full_committee"
@@ -176,15 +123,22 @@ def select_specialists(intent: IntentKind) -> list[str]:
     return list(_SPECIALIST_MAP.get(intent, ["portfolio_quant", "tax_rebalance", "market_macro"]))
 
 
+def _matches_token(text: str, term: str) -> bool:
+    clean = term.strip()
+    if not clean:
+        return False
+    pattern = rf"(?<![A-Za-z0-9]){re.escape(clean)}(?![A-Za-z0-9])"
+    return re.search(pattern, text, re.IGNORECASE) is not None
+
+
 def _extract_target_assets(question: str, snapshot: PortfolioSnapshot) -> list[str]:
     """Identify holding tickers explicitly mentioned in question, or top 3 holdings."""
-    q_lower = question.lower()
     matched: list[str] = []
     for holding in snapshot.holdings:
         if (
-            holding.asset.lower() in q_lower
-            or holding.ticker.lower() in q_lower
-            or holding.name.lower() in q_lower
+            _matches_token(question, holding.asset)
+            or _matches_token(question, holding.ticker)
+            or _matches_token(question, holding.name)
         ):
             if holding.asset not in matched:
                 matched.append(holding.asset)

@@ -192,3 +192,29 @@ def test_ticker_fallback_does_not_duplicate_correlation_matrix_entries() -> None
     assert "IS3N" not in metrics.correlation_matrix
     assert "ISHARES_EM" in metrics.insufficient_history_assets
 
+
+def test_hhi_aggregates_duplicate_asset_rows_and_skips_non_positive_gaps() -> None:
+    snap = build_demo_snapshot()
+    # Split VWCE (18000 EUR, 40%) into two 9000 EUR rows with the same holding.asset.
+    vwce = snap.holdings[0]
+    part_a = vwce.model_copy(update={"value_eur": Decimal("9000.00"), "platform": "IBKR-1"})
+    part_b = vwce.model_copy(update={"value_eur": Decimal("9000.00"), "platform": "IBKR-2"})
+    snap.holdings = [part_a, part_b, *snap.holdings[1:]]
+
+    baseline_metrics = analyze_risk(build_demo_snapshot())
+    split_metrics = analyze_risk(snap)
+
+    assert split_metrics.hhi == pytest.approx(baseline_metrics.hhi, rel=1e-9)
+    assert split_metrics.top_holding_weight_pct == pytest.approx(40.0, rel=1e-6)
+
+    # Non-positive gap in price_history must not bridge across the gap as a single return.
+    snap_gap = build_demo_snapshot()
+    snap_gap.price_history["VWCE"] = [
+        PricePoint(date="2026-11-20", value_eur=Decimal("100.00")),
+        PricePoint(date="2026-11-21", value_eur=Decimal("0.00")),
+        PricePoint(date="2026-11-22", value_eur=Decimal("150.00")),
+    ]
+    gap_metrics = analyze_risk(snap_gap)
+    assert "VWCE" in gap_metrics.insufficient_history_assets
+
+

@@ -8,7 +8,7 @@ from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -857,7 +857,9 @@ def _resolve_bridge_url(base_url: str) -> str:
     if parts.username is not None or parts.password is not None:
         raise ValueError("Bridge base_url must not embed credentials")
     if parts.path in {"", "/"}:
-        return f"{cleaned.rstrip('/')}/api/assistant/snapshot"
+        return urlunsplit(
+            (parts.scheme, parts.netloc, "/api/assistant/snapshot", parts.query, parts.fragment)
+        )
     return cleaned
 
 

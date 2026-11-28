@@ -51,14 +51,14 @@ def _normalize_series(points: list[PricePoint]) -> list[tuple[date, Decimal]]:
 
 
 def _daily_returns_series(points: list[PricePoint]) -> pd.Series:
-    """Compute a clean daily simple return series indexed by date."""
-    normalized = [(dt, float(val)) for dt, val in _normalize_series(points) if val > Decimal("0")]
+    """Compute a clean daily simple return series without bridging non-positive gaps."""
+    normalized = _normalize_series(points)
     if len(normalized) < 2:
         return pd.Series(dtype="float64")
     dates = [dt for dt, _ in normalized]
-    values = [val for _, val in normalized]
+    values = [float(val) if val > Decimal("0") else np.nan for _, val in normalized]
     series = pd.Series(values, index=pd.Index(dates), dtype="float64")
-    returns = series.pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+    returns = series.pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan).dropna()
     return returns
 
 
@@ -203,9 +203,15 @@ def analyze_risk(
     if observations < 2 or len(positive_values) < 2:
         _append_unique(notes, _INSUFFICIENT_HISTORY_NOTE)
     else:
+        raw_nw_series = pd.Series(
+            [float(val) if val > Decimal("0") else np.nan for _, val in nw_normalized],
+            dtype="float64",
+        )
+        returns_series = (
+            raw_nw_series.pct_change(fill_method=None).replace([np.inf, -np.inf], np.nan).dropna()
+        )
+        returns_arr = returns_series.to_numpy(dtype=np.float64)
         values_arr = np.array(positive_values, dtype=np.float64)
-        returns_arr = np.diff(values_arr) / values_arr[:-1]
-        returns_arr = returns_arr[np.isfinite(returns_arr)]
 
         if len(returns_arr) < 1:
             _append_unique(notes, _INSUFFICIENT_HISTORY_NOTE)
@@ -269,14 +275,15 @@ def analyze_risk(
     asset_weights: dict[str, float] = {}
 
     if total_value > _EPS:
-        weights = [float(h.value_eur) / total_value for h in snapshot.holdings]
-        for holding, weight in zip(snapshot.holdings, weights, strict=True):
+        for holding in snapshot.holdings:
+            weight = float(holding.value_eur) / total_value
             asset_weights[holding.asset] = asset_weights.get(holding.asset, 0.0) + weight
 
-        hhi = _finite_or_zero(sum(w * w for w in weights))
+        aggregated_weights = list(asset_weights.values())
+        hhi = _finite_or_zero(sum(w * w for w in aggregated_weights))
         effective_holdings = _finite_or_zero(1.0 / hhi) if hhi > _EPS else 0.0
 
-        sorted_pcts = sorted((w * 100.0 for w in weights), reverse=True)
+        sorted_pcts = sorted((w * 100.0 for w in aggregated_weights), reverse=True)
         top_holding_weight_pct = _finite_or_zero(sorted_pcts[0])
         top_3_weight_pct = _finite_or_zero(sum(sorted_pcts[:3]))
         top_5_weight_pct = _finite_or_zero(sum(sorted_pcts[:5]))

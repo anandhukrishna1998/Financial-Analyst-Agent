@@ -67,10 +67,45 @@ class Settings(BaseSettings):
         return repr(self)
 
 
+def scrub_secrets(text: str, *secrets: str | None) -> str:
+    """Replace any non-empty secret values in ``text`` with ``[REDACTED]``."""
+    cleaned = text
+    for secret in secrets:
+        if secret:
+            trimmed = secret.strip()
+            if trimmed:
+                cleaned = cleaned.replace(trimmed, "[REDACTED]")
+    return cleaned
+
+
+def collect_known_secrets(
+    settings: Settings | None = None,
+    *extra_secrets: str | None,
+) -> list[str]:
+    """Gather all sensitive secret strings that must never be logged or echoed."""
+    secrets: list[str] = []
+    if settings is not None:
+        providers: tuple[ProviderName, ...] = ("google", "groq", "openai")
+        for provider in providers:
+            key = settings.get_api_key(provider)
+            if key:
+                secrets.append(key)
+    for item in extra_secrets:
+        if item and item.strip():
+            secrets.append(item.strip())
+    return secrets
+
+
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     """Return cached application settings."""
     return Settings()
 
 
-__all__ = ["ProviderName", "Settings", "get_settings"]
+__all__ = [
+    "ProviderName",
+    "Settings",
+    "collect_known_secrets",
+    "get_settings",
+    "scrub_secrets",
+]

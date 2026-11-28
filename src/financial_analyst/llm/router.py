@@ -12,7 +12,7 @@ import openai
 from google.genai import types as genai_types
 from pydantic import BaseModel, ConfigDict, Field
 
-from financial_analyst.config import ProviderName, Settings, get_settings
+from financial_analyst.config import ProviderName, Settings, get_settings, scrub_secrets
 
 logger = logging.getLogger(__name__)
 
@@ -34,17 +34,6 @@ class LLMResponse(BaseModel):
 def _estimate_tokens(text: str) -> int:
     """Estimate token count deterministically for FakeLLM responses."""
     return max(1, len(text) // 4) if text else 0
-
-
-def _redact_secret(message: str, *secrets: str | None) -> str:
-    """Remove any secret values from exception or diagnostic strings."""
-    cleaned = message
-    for secret in secrets:
-        if secret:
-            trimmed = secret.strip()
-            if trimmed:
-                cleaned = cleaned.replace(trimmed, "[REDACTED]")
-    return cleaned
 
 
 class FakeLLM:
@@ -257,15 +246,25 @@ class LLMRouter:
                     model=model, system=system, messages=messages, api_key=api_key
                 )
             if provider == "groq":
-                return self._complete_groq(
-                    model=model, system=system, messages=messages, api_key=api_key
+                return self._complete_chat_api(
+                    provider="groq",
+                    client_factory=groq.Groq,
+                    model=model,
+                    system=system,
+                    messages=messages,
+                    api_key=api_key,
                 )
             if provider == "openai":
-                return self._complete_openai(
-                    model=model, system=system, messages=messages, api_key=api_key
+                return self._complete_chat_api(
+                    provider="openai",
+                    client_factory=openai.OpenAI,
+                    model=model,
+                    system=system,
+                    messages=messages,
+                    api_key=api_key,
                 )
         except Exception as exc:
-            safe_msg = _redact_secret(str(exc), api_key_override, api_key)
+            safe_msg = scrub_secrets(str(exc), api_key_override, api_key)
             logger.warning(
                 "LLM completion failed for provider=%s (%s)",
                 provider,
@@ -285,7 +284,11 @@ class LLMRouter:
         messages: list[dict[str, str]],
         api_key: str,
     ) -> LLMResponse:
-        client = google_genai.Client(api_key=api_key)
+        timeout_ms = max(1000, int(self.settings.request_timeout_seconds * 1000))
+        client = google_genai.Client(
+            api_key=api_key,
+            http_options=genai_types.HttpOptions(timeout=timeout_ms),
+        )
         contents: list[str] = []
         for msg in messages:
             role = msg.get("role", "user").strip().lower()
@@ -316,22 +319,24 @@ class LLMRouter:
             output_tokens=max(0, output_tokens),
         )
 
-    def _complete_groq(
+    def _complete_chat_api(
         self,
         *,
+        provider: Literal["groq", "openai"],
+        client_factory: Callable[..., Any],
         model: str,
         system: str,
         messages: list[dict[str, str]],
         api_key: str,
     ) -> LLMResponse:
-        client = groq.Groq(api_key=api_key, timeout=self.settings.request_timeout_seconds)
+        client = client_factory(api_key=api_key, timeout=self.settings.request_timeout_seconds)
         chat_messages: list[dict[str, str]] = [{"role": "system", "content": system}]
         chat_messages.extend(
             {"role": m.get("role", "user"), "content": m.get("content", "")} for m in messages
         )
         response = client.chat.completions.create(
             model=model,
-            messages=chat_messages,  # type: ignore[arg-type]
+            messages=chat_messages,
             temperature=0.1,
         )
         choices = getattr(response, "choices", []) or []
@@ -345,41 +350,7 @@ class LLMRouter:
         return LLMResponse(
             text=text,
             model=model,
-            provider="groq",
-            input_tokens=max(0, input_tokens),
-            output_tokens=max(0, output_tokens),
-        )
-
-    def _complete_openai(
-        self,
-        *,
-        model: str,
-        system: str,
-        messages: list[dict[str, str]],
-        api_key: str,
-    ) -> LLMResponse:
-        client = openai.OpenAI(api_key=api_key, timeout=self.settings.request_timeout_seconds)
-        chat_messages: list[dict[str, str]] = [{"role": "system", "content": system}]
-        chat_messages.extend(
-            {"role": m.get("role", "user"), "content": m.get("content", "")} for m in messages
-        )
-        response = client.chat.completions.create(
-            model=model,
-            messages=chat_messages,  # type: ignore[arg-type]
-            temperature=0.1,
-        )
-        choices = getattr(response, "choices", []) or []
-        text = ""
-        if choices:
-            message_obj = getattr(choices[0], "message", None)
-            text = str(getattr(message_obj, "content", "") or "")
-        usage = getattr(response, "usage", None)
-        input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-        output_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-        return LLMResponse(
-            text=text,
-            model=model,
-            provider="openai",
+            provider=provider,
             input_tokens=max(0, input_tokens),
             output_tokens=max(0, output_tokens),
         )

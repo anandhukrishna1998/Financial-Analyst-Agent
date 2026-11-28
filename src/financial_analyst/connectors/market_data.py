@@ -12,7 +12,7 @@ from typing import Any
 import yfinance as yf
 
 from financial_analyst.connectors._cache import TTLCache
-from financial_analyst.schemas.portfolio import FxRate, PricePoint
+from financial_analyst.schemas.portfolio import FxRate, PricePoint, lookup_fx_rate
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +100,15 @@ def _finite_float(value: Any) -> float | None:
     return num if math.isfinite(num) else None
 
 
+def _first_finite_float(*values: Any) -> float | None:
+    """Return the first argument that converts to a finite float (preserving 0.0)."""
+    for raw in values:
+        num = _finite_float(raw)
+        if num is not None:
+            return num
+    return None
+
+
 def _read_fast_info(ticker_obj: Any, key: str) -> Any:
     """Safely inspect ``ticker_obj.fast_info`` regardless of dict or object representation."""
     try:
@@ -160,11 +169,11 @@ class MarketDataTool:
             raw_info = getattr(ticker_obj, "info", None)
             info: dict[str, Any] = raw_info if isinstance(raw_info, dict) else {}
 
-            price = (
-                _finite_float(info.get("regularMarketPrice"))
-                or _finite_float(info.get("currentPrice"))
-                or _finite_float(info.get("previousClose"))
-                or _finite_float(_read_fast_info(ticker_obj, "lastPrice"))
+            price = _first_finite_float(
+                info.get("regularMarketPrice"),
+                info.get("currentPrice"),
+                info.get("previousClose"),
+                _read_fast_info(ticker_obj, "lastPrice"),
             )
             if not info and price is None:
                 return {"symbol": clean_symbol, "source": "yfinance", "error": "no_data"}
@@ -201,7 +210,7 @@ class MarketDataTool:
             return {
                 "symbol": clean_symbol,
                 "source": "yfinance",
-                "error": str(exc) or type(exc).__name__,
+                "error": (str(exc)[:200] or type(exc).__name__),
             }
 
     def _resolve_fx_to_eur(self, currency: str) -> Decimal | None:
@@ -221,8 +230,9 @@ class MarketDataTool:
             if rate_val is None:
                 raw_info = getattr(fx_ticker, "info", None)
                 if isinstance(raw_info, dict):
-                    rate_val = _finite_float(raw_info.get("regularMarketPrice")) or _finite_float(
-                        raw_info.get("previousClose")
+                    rate_val = _first_finite_float(
+                        raw_info.get("regularMarketPrice"),
+                        raw_info.get("previousClose"),
                     )
             if rate_val is None:
                 fx_df = fx_ticker.history(period="5d", auto_adjust=True)
@@ -269,11 +279,13 @@ class MarketDataTool:
                 raw_ccy = raw_info.get("currency")
 
         ccy = raw_ccy.strip().upper() if isinstance(raw_ccy, str) and raw_ccy.strip() else None
-        if ccy is None or ccy == "EUR":
+        if ccy is None:
+            return None
+        if ccy == "EUR":
             return Decimal("1")
 
         if fx_rates is not None:
-            matched = fx_rates.get(ccy)
+            matched = lookup_fx_rate(fx_rates, ccy)
             if matched is not None:
                 return matched.eur
 

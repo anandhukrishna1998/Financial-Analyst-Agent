@@ -15,7 +15,12 @@ from pydantic import BaseModel, ConfigDict
 
 from financial_analyst.agents.critic import build_advisory_brief
 from financial_analyst.agents.graph import run_analysis, stream_analysis
-from financial_analyst.config import ProviderName, Settings
+from financial_analyst.config import (
+    ProviderName,
+    Settings,
+    collect_known_secrets,
+    scrub_secrets,
+)
 from financial_analyst.connectors import MarketDataTool, WebResearchTool
 from financial_analyst.llm.router import LLMRouter
 from financial_analyst.quant import (
@@ -74,33 +79,49 @@ class AppServices:
     web_tool: WebResearchTool
 
 
-def scrub_secrets(text: str, *secrets: str | None) -> str:
-    """Replace any non-empty secret values in ``text`` with ``[REDACTED]``."""
-    cleaned = text
-    for secret in secrets:
-        if secret:
-            trimmed = secret.strip()
-            if trimmed:
-                cleaned = cleaned.replace(trimmed, "[REDACTED]")
-    return cleaned
-
-
-def collect_known_secrets(
-    settings: Settings | None = None,
-    *extra_secrets: str | None,
-) -> list[str]:
-    """Gather all sensitive secret strings that must never be logged or echoed."""
-    secrets: list[str] = []
-    if settings is not None:
-        providers: tuple[ProviderName, ...] = ("google", "groq", "openai")
-        for provider in providers:
-            key = settings.get_api_key(provider)
-            if key:
-                secrets.append(key)
-    for item in extra_secrets:
-        if item and item.strip():
-            secrets.append(item.strip())
-    return secrets
+def _scrub_ask_response(response: AskResponse, secrets: list[str]) -> AskResponse:
+    """Scrub any known secrets from ``AskResponse`` fields before returning or printing."""
+    if not secrets:
+        return response
+    brief = response.structured_brief
+    if brief is not None:
+        brief = brief.model_copy(
+            update={
+                "headline": scrub_secrets(brief.headline, *secrets),
+                "executive_summary": scrub_secrets(brief.executive_summary, *secrets),
+                "recommendations": [
+                    rec.model_copy(
+                        update={
+                            "title": scrub_secrets(rec.title, *secrets),
+                            "rationale": scrub_secrets(rec.rationale, *secrets),
+                        }
+                    )
+                    for rec in brief.recommendations
+                ],
+                "risks": [scrub_secrets(item, *secrets) for item in brief.risks],
+                "assumptions_and_gaps": [
+                    scrub_secrets(item, *secrets) for item in brief.assumptions_and_gaps
+                ],
+            }
+        )
+    scrubbed_trace = [
+        entry.model_copy(
+            update={
+                "summary": scrub_secrets(entry.summary, *secrets)
+                if entry.summary is not None
+                else None
+            }
+        )
+        for entry in response.trace
+    ]
+    return response.model_copy(
+        update={
+            "answer": scrub_secrets(response.answer, *secrets),
+            "structured_brief": brief,
+            "model": scrub_secrets(response.model, *secrets),
+            "trace": scrubbed_trace,
+        }
+    )
 
 
 def _normalize_api_key(raw_key: str | None) -> str | None:
@@ -210,6 +231,8 @@ def _raise_sanitized_llm_error(
     settings: Settings,
     raw_api_key: str | None,
 ) -> None:
+    if not isinstance(exc, (RuntimeError, TimeoutError, ConnectionError, OSError)):
+        raise exc
     secrets = collect_known_secrets(settings, raw_api_key)
     safe_msg = scrub_secrets(str(exc), *secrets)
     logger.warning("LLM execution failed (%s): %s", type(exc).__name__, safe_msg)
@@ -219,6 +242,49 @@ def _raise_sanitized_llm_error(
         status_code=status_code,
         detail=f"Upstream LLM request failed: {safe_msg}",
     ) from None
+
+
+def execute_portfolio_audit(
+    *,
+    snapshot: PortfolioSnapshot,
+    settings: Settings,
+    llm_router: LLMRouter,
+    market_tool: MarketDataTool | None = None,
+    web_tool: WebResearchTool | None = None,
+    add_eur: Decimal = Decimal("0.00"),
+    api_key_override: str | None = None,
+    provider_override: ProviderName | None = None,
+) -> PortfolioAnalysisResponse:
+    """Run deterministic quant engines plus full-committee LLM audit with secret scrubbing."""
+    quant = build_full_quant_analysis(snapshot, settings, add_eur=add_eur)
+    response = run_analysis(
+        snapshot=snapshot,
+        question=(
+            "Run a comprehensive multi-agent portfolio audit covering risk, "
+            "rebalancing, tax optimization, and goal progress."
+        ),
+        mode="audit",
+        api_key_override=api_key_override,
+        provider_override=provider_override,
+        add_eur=add_eur,
+        llm_router=llm_router,
+        market_tool=market_tool,
+        web_tool=web_tool,
+        settings=settings,
+    )
+    secrets = collect_known_secrets(settings, api_key_override)
+    safe_response = _scrub_ask_response(response, secrets)
+    brief = safe_response.structured_brief or build_advisory_brief(
+        snapshot=snapshot,
+        answer_text=safe_response.answer,
+        quant_findings={"risk": quant.risk.model_dump(mode="json")},
+        tax_rebalance_findings={
+            "rebalance": quant.rebalance.model_dump(mode="json"),
+            "tax": quant.tax.model_dump(mode="json"),
+        },
+        market_findings={},
+    )
+    return PortfolioAnalysisResponse(quant=quant, brief=brief, response=safe_response)
 
 
 def build_router() -> APIRouter:
@@ -250,8 +316,9 @@ def build_router() -> APIRouter:
         provider_override = _parse_provider_header(x_llm_provider)
         _ensure_llm_configured(services.llm_router, provider_override, api_key_override)
 
+        secrets = collect_known_secrets(services.settings, x_llm_api_key)
         try:
-            return run_analysis(
+            response = run_analysis(
                 snapshot=payload.snapshot,
                 question=payload.question,
                 mode=payload.mode,
@@ -264,6 +331,7 @@ def build_router() -> APIRouter:
                 web_tool=services.web_tool,
                 settings=services.settings,
             )
+            return _scrub_ask_response(response, secrets)
         except HTTPException:
             raise
         except Exception as exc:
@@ -339,41 +407,22 @@ def build_router() -> APIRouter:
             snapshot = payload
             add_eur = Decimal("0.00")
 
-        quant = build_full_quant_analysis(snapshot, services.settings, add_eur=add_eur)
-
         try:
-            response = run_analysis(
+            return execute_portfolio_audit(
                 snapshot=snapshot,
-                question=(
-                    "Run a comprehensive multi-agent portfolio audit covering risk, "
-                    "rebalancing, tax optimization, and goal progress."
-                ),
-                mode="audit",
-                api_key_override=api_key_override,
-                provider_override=provider_override,
-                add_eur=add_eur,
+                settings=services.settings,
                 llm_router=services.llm_router,
                 market_tool=services.market_tool,
                 web_tool=services.web_tool,
-                settings=services.settings,
+                add_eur=add_eur,
+                api_key_override=api_key_override,
+                provider_override=provider_override,
             )
         except HTTPException:
             raise
         except Exception as exc:
             _raise_sanitized_llm_error(exc, services.settings, x_llm_api_key)
             raise  # unreachable
-
-        brief = response.structured_brief or build_advisory_brief(
-            snapshot=snapshot,
-            answer_text=response.answer,
-            quant_findings={"risk": quant.risk.model_dump(mode="json")},
-            tax_rebalance_findings={
-                "rebalance": quant.rebalance.model_dump(mode="json"),
-                "tax": quant.tax.model_dump(mode="json"),
-            },
-            market_findings={},
-        )
-        return PortfolioAnalysisResponse(quant=quant, brief=brief, response=response)
 
     return router
 
@@ -386,5 +435,6 @@ __all__ = [
     "build_full_quant_analysis",
     "build_router",
     "collect_known_secrets",
+    "execute_portfolio_audit",
     "scrub_secrets",
 ]

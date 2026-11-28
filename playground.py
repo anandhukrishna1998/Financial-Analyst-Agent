@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, cast
+from urllib.parse import urlsplit
 
 import httpx
 import pandas as pd
@@ -17,8 +18,7 @@ import streamlit as st
 
 from financial_analyst.agents.critic import build_advisory_brief, convert_eur_to_display
 from financial_analyst.agents.graph import run_analysis
-from financial_analyst.api.routes import scrub_secrets
-from financial_analyst.config import ProviderName, Settings
+from financial_analyst.config import ProviderName, Settings, collect_known_secrets, scrub_secrets
 from financial_analyst.connectors import (
     build_demo_snapshot,
     fetch_snapshot_from_bridge,
@@ -113,6 +113,35 @@ def prepare_dashboard_data(
     )
 
 
+def _validate_api_url(raw_url: str) -> str:
+    """Validate optional ANALYST_API_URL (http/https only, no embedded credentials)."""
+    cleaned = raw_url.strip().rstrip("/")
+    parts = urlsplit(cleaned)
+    if parts.scheme not in {"http", "https"} or not parts.netloc:
+        raise ValueError("ANALYST_API_URL must be an http:// or https:// URL")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("ANALYST_API_URL must not embed credentials")
+    return cleaned
+
+
+def _pair_qa_history(history: list[tuple[str, str]] | None) -> list[tuple[str, str]]:
+    """Convert workbench role-message list [('user', q), ('assistant', a)] to Q&A pairs."""
+    if not history:
+        return []
+    pairs: list[tuple[str, str]] = []
+    pending_user: str | None = None
+    for first, second in history:
+        if first in {"user", "assistant"}:
+            if first == "user":
+                pending_user = second
+            elif first == "assistant" and pending_user is not None:
+                pairs.append((pending_user, second))
+                pending_user = None
+        else:
+            pairs.append((first, second))
+    return pairs
+
+
 def execute_workbench_chat(
     *,
     snapshot: PortfolioSnapshot,
@@ -131,13 +160,15 @@ def execute_workbench_chat(
     if not clean_question:
         raise ValueError("Question must not be empty.")
 
+    qa_history = _pair_qa_history(history)
     clean_key = (api_key_override or "").strip() or None
-    target_url = (analyst_api_url or "").strip().rstrip("/")
-    if target_url:
+    raw_url = (analyst_api_url or "").strip()
+    if raw_url:
+        target_url = _validate_api_url(raw_url)
         payload = AskRequest(
             question=clean_question,
             mode=mode,
-            history=list(history or []),
+            history=qa_history,
             snapshot=snapshot,
             add_eur=add_eur,
         )
@@ -152,27 +183,33 @@ def execute_workbench_chat(
             follow_redirects=False,
             transport=http_transport,
         ) as client:
-            response = client.post(
+            http_response = client.post(
                 f"{target_url}/v1/ask",
                 json=payload.model_dump(mode="json"),
                 headers=headers,
             )
-            response.raise_for_status()
-            return AskResponse.model_validate(response.json())
+            http_response.raise_for_status()
+            parsed = AskResponse.model_validate(http_response.json())
+            secrets = collect_known_secrets(Settings(), clean_key)
+            return parsed.model_copy(
+                update={"answer": scrub_secrets(parsed.answer, *secrets)}
+            )
 
     settings = Settings()
     router = LLMRouter(settings=settings, fake_llm=fake_llm)
-    return run_analysis(
+    response = run_analysis(
         snapshot=snapshot,
         question=clean_question,
         mode=mode,
-        history=history,
+        history=qa_history,
         api_key_override=clean_key,
         provider_override=provider_override,
         add_eur=add_eur,
         llm_router=router,
         settings=settings,
     )
+    secrets = collect_known_secrets(settings, clean_key)
+    return response.model_copy(update={"answer": scrub_secrets(response.answer, *secrets)})
 
 
 def _format_money(amount_eur: Decimal, snapshot: PortfolioSnapshot) -> str:
@@ -368,9 +405,9 @@ def _render_executive_tab(data: DashboardData) -> None:
 
     col_left, col_right = st.columns(2)
     with col_left:
-        st.plotly_chart(_build_net_worth_figure(snap), use_container_width=True)
+        st.plotly_chart(_build_net_worth_figure(snap), width="stretch")
     with col_right:
-        st.plotly_chart(_build_allocation_figure(snap), use_container_width=True)
+        st.plotly_chart(_build_allocation_figure(snap), width="stretch")
 
     st.markdown("### Committee Recommendations")
     rec_rows = [
@@ -386,7 +423,7 @@ def _render_executive_tab(data: DashboardData) -> None:
         for r in brief.recommendations
     ]
     if rec_rows:
-        st.dataframe(pd.DataFrame(rec_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(rec_rows), width="stretch", hide_index=True)
     else:
         st.caption("No committee recommendations available for this snapshot.")
 
@@ -403,7 +440,7 @@ def _render_executive_tab(data: DashboardData) -> None:
             }
             for m in data.movers
         ]
-        st.dataframe(pd.DataFrame(mover_rows), use_container_width=True, hide_index=True)
+        st.dataframe(pd.DataFrame(mover_rows), width="stretch", hide_index=True)
 
     if brief.risks or brief.assumptions_and_gaps:
         st.markdown("### Risks & Data Gaps")
@@ -455,7 +492,7 @@ def _render_risk_tab(data: DashboardData) -> None:
     )
     m8.metric("Effective Holdings (1/HHI)", f"{risk.effective_holdings:.2f}")
 
-    st.plotly_chart(_build_correlation_heatmap(risk), use_container_width=True)
+    st.plotly_chart(_build_correlation_heatmap(risk), width="stretch")
 
     c1, c2, c3 = st.columns(3)
     with c1:
@@ -464,7 +501,7 @@ def _render_risk_tab(data: DashboardData) -> None:
             pd.DataFrame(
                 [{"Broker": k, "Weight (%)": v} for k, v in risk.broker_concentration.items()]
             ),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
     with c2:
@@ -473,7 +510,7 @@ def _render_risk_tab(data: DashboardData) -> None:
             pd.DataFrame(
                 [{"Currency": k, "Weight (%)": v} for k, v in risk.currency_concentration.items()]
             ),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
     with c3:
@@ -482,7 +519,7 @@ def _render_risk_tab(data: DashboardData) -> None:
             pd.DataFrame(
                 [{"Sector": k, "Weight (%)": v} for k, v in risk.sector_concentration.items()]
             ),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
@@ -497,7 +534,7 @@ def _render_rebalance_tax_tab(data: DashboardData) -> None:
     tax = data.tax
 
     st.subheader("Rebalance Planner & Jurisdiction-Isolated Tax Optimization")
-    st.plotly_chart(_build_rebalance_bar_figure(data.snapshot), use_container_width=True)
+    st.plotly_chart(_build_rebalance_bar_figure(data.snapshot), width="stretch")
 
     col_cash, col_full = st.columns(2)
     with col_cash:
@@ -514,7 +551,7 @@ def _render_rebalance_tax_tab(data: DashboardData) -> None:
                         for a in rebal.new_cash_allocations
                     ]
                 ),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
         else:
@@ -539,7 +576,7 @@ def _render_rebalance_tax_tab(data: DashboardData) -> None:
                         for t in rebal.full_rebalance_trades
                     ]
                 ),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
             )
         else:
@@ -558,11 +595,11 @@ def _render_rebalance_tax_tab(data: DashboardData) -> None:
         gain_df = _tax_candidates_df(india.gain_harvest_candidates)
         if not gain_df.empty:
             st.markdown("**LTCG Gain-Harvest Candidates**")
-            st.dataframe(gain_df, use_container_width=True, hide_index=True)
+            st.dataframe(gain_df, width="stretch", hide_index=True)
         watch_in_df = _tax_candidates_df(india.near_long_term_watch)
         if not watch_in_df.empty:
             st.markdown("**45-Day ST → LT Watch (India)**")
-            st.dataframe(watch_in_df, use_container_width=True, hide_index=True)
+            st.dataframe(watch_in_df, width="stretch", hide_index=True)
 
     with col_eur:
         eur = tax.eur_bucket
@@ -574,11 +611,11 @@ def _render_rebalance_tax_tab(data: DashboardData) -> None:
         loss_df = _tax_candidates_df(eur.loss_harvest_candidates)
         if not loss_df.empty:
             st.markdown("**EUR Tax-Loss Harvest Candidates**")
-            st.dataframe(loss_df, use_container_width=True, hide_index=True)
+            st.dataframe(loss_df, width="stretch", hide_index=True)
         watch_eur_df = _tax_candidates_df(eur.near_long_term_watch)
         if not watch_eur_df.empty:
             st.markdown("**45-Day ST → LT Watch (EUR)**")
-            st.dataframe(watch_eur_df, use_container_width=True, hide_index=True)
+            st.dataframe(watch_eur_df, width="stretch", hide_index=True)
 
     for warn in tax.warnings:
         st.warning(warn)
@@ -590,7 +627,7 @@ def _render_monte_carlo_tab(data: DashboardData) -> None:
         st.info("No financial goals configured in this snapshot.")
         return
 
-    st.plotly_chart(_build_monte_carlo_figure(data.monte_carlo), use_container_width=True)
+    st.plotly_chart(_build_monte_carlo_figure(data.monte_carlo), width="stretch")
     rows = [
         {
             "Goal": mc.goal_name,
@@ -606,7 +643,7 @@ def _render_monte_carlo_tab(data: DashboardData) -> None:
         }
         for mc in data.monte_carlo
     ]
-    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
 
 def _render_chat_tab(
@@ -668,7 +705,8 @@ def _render_chat_tab(
                 st.error(f"Analysis failed: {safe_err}")
                 return
 
-        st.markdown(response.answer)
+        safe_answer = scrub_secrets(response.answer, api_key_input)
+        st.markdown(safe_answer)
         meta_parts = [
             f"status={response.status}",
             f"model={response.model or 'n/a'}",
@@ -679,8 +717,14 @@ def _render_chat_tab(
         st.caption(" · ".join(meta_parts))
 
     history.append(("user", clean_prompt))
-    history.append(("assistant", response.answer))
+    history.append(("assistant", safe_answer))
     st.session_state["workbench_chat_history"] = history[-20:]
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _cached_fetch_bridge_snapshot(bridge_url: str) -> dict[str, Any]:
+    """Fetch and cache the Sangam bridge JSON payload for 30s across widget reruns."""
+    return fetch_snapshot_from_bridge(bridge_url).model_dump(mode="json")
 
 
 def _load_sidebar_snapshot() -> PortfolioSnapshot:
@@ -710,7 +754,8 @@ def _load_sidebar_snapshot() -> PortfolioSnapshot:
         )
         if bridge_url.strip():
             try:
-                return fetch_snapshot_from_bridge(bridge_url.strip())
+                cached_json = _cached_fetch_bridge_snapshot(bridge_url.strip())
+                return PortfolioSnapshot.model_validate(cached_json)
             except Exception as exc:
                 st.sidebar.warning(f"Bridge unreachable ({exc}); using demo snapshot.")
         return build_demo_snapshot()

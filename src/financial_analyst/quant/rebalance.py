@@ -104,7 +104,11 @@ def build_rebalance_plan(
     rebalance = snapshot.rebalance
     buckets = rebalance.buckets
 
-    bucket_sum = sum((b.current_eur for b in buckets), Decimal("0.00")).quantize(_CENT)
+    bucket_current_eur = {
+        b.asset_class: b.current_eur.quantize(_CENT, rounding=ROUND_HALF_UP)
+        for b in buckets
+    }
+    bucket_sum = sum(bucket_current_eur.values(), Decimal("0.00")).quantize(_CENT)
     total_portfolio_eur = (
         rebalance.total_eur
         if rebalance.total_eur > Decimal("0")
@@ -160,7 +164,7 @@ def build_rebalance_plan(
             if bucket.target_pct <= 0.0:
                 continue
             target_after = (post_total * Decimal(str(bucket.target_pct))) / target_pct_sum
-            need = target_after - bucket.current_eur
+            need = target_after - bucket_current_eur[bucket.asset_class]
             if need > Decimal("0"):
                 underweight_needs.append((bucket.asset_class, need))
 
@@ -192,7 +196,7 @@ def build_rebalance_plan(
         target_eur_map = _allocate_exact_cents(bucket_sum, target_weights)
         for bucket in buckets:
             target_eur = target_eur_map.get(bucket.asset_class, Decimal("0.00"))
-            delta = (target_eur - bucket.current_eur).quantize(_CENT)
+            delta = (target_eur - bucket_current_eur[bucket.asset_class]).quantize(_CENT)
             if delta == Decimal("0.00"):
                 continue
 

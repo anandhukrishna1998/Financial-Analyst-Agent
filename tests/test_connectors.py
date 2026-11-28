@@ -382,3 +382,71 @@ def test_market_data_tool_fetch_history_converts_non_eur_currencies_to_eur(
 
     # 4. Safe skip when non-EUR FX lookup fails (INREUR=X returns empty and no fx_rates)
     assert tool.fetch_history("RELIANCE.NS", period="1y") == []
+
+
+def test_bridge_url_preserves_query_and_market_data_handles_zero_and_unknown_ccy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = build_demo_snapshot()
+    captured: dict[str, Any] = {}
+
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return expected.model_dump(mode="json")
+
+    class FakeClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> FakeClient:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def get(self, url: str, headers: dict[str, str] | None = None) -> FakeResponse:
+            captured["url"] = url
+            return FakeResponse()
+
+    monkeypatch.setattr("financial_analyst.connectors.sangam_client.httpx.Client", FakeClient)
+    fetch_snapshot_from_bridge("http://127.0.0.1:8080/?scope=readonly")
+    assert captured["url"] == "http://127.0.0.1:8080/api/assistant/snapshot?scope=readonly"
+
+    class FakeEdgeTicker:
+        def __init__(self, symbol: str) -> None:
+            self.symbol = symbol
+            self.fast_info: dict[str, Any] = {}
+            self.info = (
+                {"regularMarketPrice": 0.0, "previousClose": 12.5, "currency": "EUR"}
+                if symbol == "ZERO.DE"
+                else {}
+            )
+
+        def history(self, period: str = "1y", auto_adjust: bool = True) -> pd.DataFrame:
+            return pd.DataFrame(
+                {"Close": [100.0, 110.0]},
+                index=pd.to_datetime(["2026-11-24", "2026-11-25"]),
+            )
+
+    monkeypatch.setattr("yfinance.Ticker", FakeEdgeTicker)
+    tool = MarketDataTool(cache_ttl_seconds=300)
+
+    # 0.0 price must be preserved instead of falling through to previousClose=12.5.
+    zero_quote = tool.fetch_quote_and_fundamentals("ZERO.DE")
+    assert zero_quote["price"] == 0.0
+
+    # Unknown currency fails closed instead of defaulting 1:1 to EUR.
+    assert tool.fetch_history("UNKNOWN_CCY", period="1y") == []
+
+    # Case-insensitive fx_rates lookup succeeds for lowercase key.
+    inr_hist = tool.fetch_history(
+        "RELIANCE.NS",
+        period="1y",
+        currency="inr",
+        fx_rates={"inr": FxRate(eur=Decimal("0.0110"))},
+    )
+    assert [pt.value_eur for pt in inr_hist] == [Decimal("1.100000"), Decimal("1.210000")]
+

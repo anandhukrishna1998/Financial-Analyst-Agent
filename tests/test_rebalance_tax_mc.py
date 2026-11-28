@@ -406,3 +406,29 @@ def test_tax_optimizer_skips_upstox_lot_when_native_gain_and_fx_missing() -> Non
     assert len(case_report.india_fy.gain_harvest_candidates) >= 1
     assert case_report.india_fy.estimated_harvestable_ltcg_inr > Decimal("1000.00")
 
+
+def test_rebalance_quantizes_fractional_buckets_and_mc_skips_risk_when_no_goals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snap = build_demo_snapshot()
+    snap.rebalance.buckets[0].current_eur = Decimal("30900.004")
+    snap.rebalance.buckets[1].current_eur = Decimal("0.004")
+    snap.rebalance.buckets[2].current_eur = Decimal("3300.004")
+    snap.rebalance.buckets[3].current_eur = Decimal("10799.988")
+
+    plan = build_rebalance_plan(snap)
+    buys = sum(t.amount_eur for t in plan.full_rebalance_trades if t.action == "buy")
+    sells = sum(t.amount_eur for t in plan.full_rebalance_trades if t.action == "sell")
+    assert buys == sells
+
+    from financial_analyst.quant import monte_carlo
+
+    def _boom(*args: object, **kwargs: object) -> object:
+        raise AssertionError("analyze_risk should not run when snapshot.goals is empty")
+
+    monkeypatch.setattr(monte_carlo, "analyze_risk", _boom)
+    no_goal_snap = build_demo_snapshot()
+    no_goal_snap.goals = []
+    assert simulate_goals(no_goal_snap) == []
+
+

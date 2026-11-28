@@ -11,7 +11,7 @@ from financial_analyst.schemas.analysis import (
     TaxHarvestReport,
     TaxLotCandidate,
 )
-from financial_analyst.schemas.portfolio import OpenLot, PortfolioSnapshot
+from financial_analyst.schemas.portfolio import OpenLot, PortfolioSnapshot, lookup_fx_rate
 
 _CENT = Decimal("0.01")
 _QTY_QUANT = Decimal("0.0001")
@@ -38,12 +38,7 @@ def _resolve_native_gain(lot: OpenLot, snapshot: PortfolioSnapshot) -> Decimal |
         return lot.unrealized_gain_eur.quantize(_CENT)
     if not currency:
         return None
-    fx_rate = snapshot.fx.get(currency)
-    if fx_rate is None:
-        for fx_key, candidate in snapshot.fx.items():
-            if fx_key.strip().upper() == currency:
-                fx_rate = candidate
-                break
+    fx_rate = lookup_fx_rate(snapshot.fx, currency)
     if fx_rate is not None and fx_rate.eur > Decimal("0"):
         return (lot.unrealized_gain_eur / fx_rate.eur).quantize(_CENT)
     return None

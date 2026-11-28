@@ -174,8 +174,12 @@ def simulate_goals(
     if annual_volatility is not None:
         if not math.isfinite(annual_volatility) or annual_volatility < 0.0:
             raise ValueError("annual_volatility must be a finite non-negative percentage")
+        if not snapshot.goals:
+            return []
         vol_pct = float(annual_volatility)
     else:
+        if not snapshot.goals:
+            return []
         risk = analyze_risk(snapshot)
         if (
             risk.annualized_volatility_pct is not None
@@ -185,9 +189,6 @@ def simulate_goals(
             vol_pct = float(risk.annualized_volatility_pct)
         else:
             vol_pct = _DEFAULT_VOLATILITY_PCT
-
-    if not snapshot.goals:
-        return []
 
     as_of_date = _parse_as_of_date(snapshot.as_of)
     sigma = vol_pct / 100.0

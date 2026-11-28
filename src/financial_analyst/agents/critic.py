@@ -5,11 +5,17 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Sequence
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal
 
 from financial_analyst.agents.state import AnalystState
-from financial_analyst.config import Settings, get_settings
+from financial_analyst.config import (
+    Settings,
+    collect_known_secrets,
+    get_settings,
+    scrub_secrets,
+)
 from financial_analyst.connectors import sanitize_untrusted_text
 from financial_analyst.llm.router import LLMRouter, TierName
 from financial_analyst.schemas.advisory import (
@@ -18,7 +24,7 @@ from financial_analyst.schemas.advisory import (
     Recommendation,
     ToolTrace,
 )
-from financial_analyst.schemas.portfolio import PortfolioSnapshot
+from financial_analyst.schemas.portfolio import PortfolioSnapshot, lookup_fx_rate
 
 _CENT = Decimal("0.01")
 _NUM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.-])(-?\d[\d,]*(?:\.\d+)?)(%?)")
@@ -68,14 +74,30 @@ def convert_eur_to_display(
     display_ccy = (snapshot.display_currency or "EUR").strip().upper() or "EUR"
     if display_ccy == "EUR":
         return base.quantize(_CENT, rounding=ROUND_HALF_UP), "EUR"
-    fx_rate = snapshot.fx.get(display_ccy)
+    fx_rate = lookup_fx_rate(snapshot.fx, display_ccy)
     if fx_rate is not None and fx_rate.eur > Decimal("0"):
         converted = (base / fx_rate.eur).quantize(_CENT, rounding=ROUND_HALF_UP)
         return converted, display_ccy
     return base.quantize(_CENT, rounding=ROUND_HALF_UP), "EUR"
 
 
-def _collect_numbers_from_obj(obj: Any, sink: set[float]) -> None:
+def _is_eur_field(key: str) -> bool:
+    lower = key.lower()
+    return (
+        lower == "eur"
+        or lower.endswith("_eur")
+        or "price_eur" in lower
+        or lower in {"net_worth_series", "price_history"}
+    )
+
+
+def _collect_numbers_from_obj(
+    obj: Any,
+    sink: set[float],
+    *,
+    eur_sink: set[float] | None = None,
+    in_eur_context: bool = False,
+) -> None:
     """Recursively collect all finite numeric values from dicts/lists/primitives."""
     if isinstance(obj, bool):
         return
@@ -83,6 +105,9 @@ def _collect_numbers_from_obj(obj: Any, sink: set[float]) -> None:
         val = float(obj)
         sink.add(val)
         sink.add(abs(val))
+        if in_eur_context and eur_sink is not None:
+            eur_sink.add(val)
+            eur_sink.add(abs(val))
         return
     if isinstance(obj, str):
         stripped = obj.strip().replace(",", "")
@@ -90,16 +115,20 @@ def _collect_numbers_from_obj(obj: Any, sink: set[float]) -> None:
             val = float(stripped)
             sink.add(val)
             sink.add(abs(val))
+            if in_eur_context and eur_sink is not None:
+                eur_sink.add(val)
+                eur_sink.add(abs(val))
         except ValueError:
             pass
         return
     if isinstance(obj, dict):
-        for v in obj.values():
-            _collect_numbers_from_obj(v, sink)
+        for k, v in obj.items():
+            child_eur = in_eur_context or (isinstance(k, str) and _is_eur_field(k))
+            _collect_numbers_from_obj(v, sink, eur_sink=eur_sink, in_eur_context=child_eur)
         return
     if isinstance(obj, (list, tuple, set)):
         for item in obj:
-            _collect_numbers_from_obj(item, sink)
+            _collect_numbers_from_obj(item, sink, eur_sink=eur_sink, in_eur_context=in_eur_context)
 
 
 def _build_verified_number_set(
@@ -110,6 +139,7 @@ def _build_verified_number_set(
 ) -> set[float]:
     """Collect all grounded numbers (EUR, display currency, INR, percentages, constants)."""
     numbers: set[float] = set()
+    eur_numbers: set[float] = set()
 
     benign_constants = (
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
@@ -156,18 +186,17 @@ def _build_verified_number_set(
                         "unrealized_gain_native",
                     ):
                         lot_dict.pop(field, None)
-    _collect_numbers_from_obj(snap_dump, numbers)
-    _collect_numbers_from_obj(quant_findings, numbers)
-    _collect_numbers_from_obj(tax_rebalance_findings, numbers)
-    _collect_numbers_from_obj(market_findings, numbers)
+    _collect_numbers_from_obj(snap_dump, numbers, eur_sink=eur_numbers)
+    _collect_numbers_from_obj(quant_findings, numbers, eur_sink=eur_numbers)
+    _collect_numbers_from_obj(tax_rebalance_findings, numbers, eur_sink=eur_numbers)
+    _collect_numbers_from_obj(market_findings, numbers, eur_sink=eur_numbers)
 
-    # Also add display_currency-converted versions of every EUR figure in snapshot & findings.
+    # Add display_currency-converted versions of EUR-denominated values only.
     display_ccy = (snapshot.display_currency or "EUR").strip().upper() or "EUR"
-    fx_rate = snapshot.fx.get(display_ccy)
+    fx_rate = lookup_fx_rate(snapshot.fx, display_ccy)
     if display_ccy != "EUR" and fx_rate is not None and fx_rate.eur > Decimal("0"):
         factor = float(fx_rate.eur)
-        eur_snapshot_vals = list(numbers)
-        for val in eur_snapshot_vals:
+        for val in eur_numbers:
             converted = round(val / factor, 2)
             numbers.add(converted)
             numbers.add(abs(converted))
@@ -247,11 +276,19 @@ def validate_grounding(
     tax_rebalance_findings: dict[str, Any],
     market_findings: dict[str, Any],
     api_key_override: str | None = None,
+    known_secrets: Sequence[str] | None = None,
 ) -> list[str]:
     """Deterministically validate LLM output for grounding, as_of, completeness, and leaks."""
     issues: list[str] = []
 
-    if api_key_override and api_key_override.strip() and api_key_override.strip() in answer_text:
+    secret_candidates: list[str] = []
+    if api_key_override and api_key_override.strip():
+        secret_candidates.append(api_key_override.strip())
+    for item in known_secrets or ():
+        if item and item.strip():
+            secret_candidates.append(item.strip())
+
+    if any(secret in answer_text for secret in secret_candidates):
         issues.append("Secret API key leaked into generated output.")
 
     if snapshot.as_of:
@@ -295,6 +332,17 @@ def validate_grounding(
     return issues
 
 
+def _wrap_untrusted_list(items: Any, *, max_chars: int = 120) -> list[Any]:
+    if not isinstance(items, list):
+        return []
+    return [
+        sanitize_untrusted_text(item, max_chars=max_chars, wrap=True)
+        if isinstance(item, str)
+        else item
+        for item in items
+    ]
+
+
 def _build_converted_snapshot_summary(snapshot: PortfolioSnapshot) -> dict[str, Any]:
     """Build exact snapshot summary in both EUR and display_currency for LLM context."""
     total_disp, disp_ccy = convert_eur_to_display(snapshot.overview.total_eur, snapshot)
@@ -309,8 +357,8 @@ def _build_converted_snapshot_summary(snapshot: PortfolioSnapshot) -> dict[str, 
                 "asset": sanitize_untrusted_text(h.asset, max_chars=80, wrap=True),
                 "ticker": sanitize_untrusted_text(h.ticker, max_chars=80, wrap=True),
                 "name": sanitize_untrusted_text(h.name, max_chars=200, wrap=True),
-                "platform": h.platform,
-                "asset_class": h.asset_class,
+                "platform": sanitize_untrusted_text(h.platform, max_chars=60, wrap=True),
+                "asset_class": sanitize_untrusted_text(h.asset_class, max_chars=60, wrap=True),
                 "value_eur": str(h.value_eur),
                 f"value_{disp_ccy.lower()}": str(h_disp),
                 "weight_pct": h.weight_pct,
@@ -325,8 +373,12 @@ def _build_converted_snapshot_summary(snapshot: PortfolioSnapshot) -> dict[str, 
                     else (str(h.gain_eur) if h.gain_eur is not None else None)
                 ),
                 "gain_pct": None if incomplete_cost else h.gain_pct,
-                "reconciliation_status": h.reconciliation_status,
-                "cost_status": h.cost_status,
+                "reconciliation_status": sanitize_untrusted_text(
+                    h.reconciliation_status, max_chars=60, wrap=False
+                ),
+                "cost_status": sanitize_untrusted_text(
+                    h.cost_status, max_chars=60, wrap=False
+                ),
                 "incomplete_cost_history": incomplete_cost,
             }
         )
@@ -341,6 +393,39 @@ def _build_converted_snapshot_summary(snapshot: PortfolioSnapshot) -> dict[str, 
         }
         for a in snapshot.alerts
     ]
+    by_platform_summary = []
+    for bucket in snapshot.overview.by_platform:
+        b_disp, _ = convert_eur_to_display(bucket.value_eur, snapshot)
+        by_platform_summary.append(
+            {
+                "name": sanitize_untrusted_text(bucket.name, max_chars=80, wrap=True),
+                "value_eur": str(bucket.value_eur),
+                f"value_{disp_ccy.lower()}": str(b_disp),
+                "weight_pct": bucket.weight_pct,
+            }
+        )
+    by_class_summary = []
+    for bucket in snapshot.overview.by_class:
+        b_disp, _ = convert_eur_to_display(bucket.value_eur, snapshot)
+        by_class_summary.append(
+            {
+                "name": sanitize_untrusted_text(bucket.name, max_chars=80, wrap=True),
+                "value_eur": str(bucket.value_eur),
+                f"value_{disp_ccy.lower()}": str(b_disp),
+                "weight_pct": bucket.weight_pct,
+            }
+        )
+    sips_summary = [
+        {
+            "fund": sanitize_untrusted_text(s.fund, max_chars=200, wrap=True),
+            "asset": sanitize_untrusted_text(s.asset, max_chars=80, wrap=True),
+            "frequency": sanitize_untrusted_text(s.frequency, max_chars=40, wrap=False),
+            "amount_inr": str(s.amount_inr),
+            "status": sanitize_untrusted_text(s.status, max_chars=40, wrap=False),
+            "next_instalment": s.next_instalment,
+        }
+        for s in snapshot.sips
+    ]
     return {
         "as_of": snapshot.as_of,
         "display_currency": disp_ccy,
@@ -350,28 +435,39 @@ def _build_converted_snapshot_summary(snapshot: PortfolioSnapshot) -> dict[str, 
         f"unrealized_gain_{disp_ccy.lower()}": str(gain_disp),
         "cash_eur": str(snapshot.overview.cash_eur),
         f"cash_{disp_ccy.lower()}": str(cash_disp),
-        "by_platform": [b.model_dump(mode="json") for b in snapshot.overview.by_platform],
-        "by_class": [b.model_dump(mode="json") for b in snapshot.overview.by_class],
+        "by_platform": by_platform_summary,
+        "by_class": by_class_summary,
         "holdings": holdings_summary,
         "alerts": alerts_summary,
         "india_fy_tax": snapshot.tax.india_fy.model_dump(mode="json"),
         "calendar_eur_tax": snapshot.tax.calendar_eur.model_dump(mode="json"),
-        "sips_inr": [s.model_dump(mode="json") for s in snapshot.sips],
+        "sips_inr": sips_summary,
     }
 
 
 def _sanitize_quant_findings_for_llm(quant_findings: dict[str, Any]) -> dict[str, Any]:
-    """Return a shallow copy of quant_findings with instrument names wrapped as untrusted."""
+    """Return a shallow copy of quant_findings with external labels wrapped as untrusted."""
     if not quant_findings:
         return {}
     sanitized = dict(quant_findings)
+    risk = sanitized.get("risk")
+    if isinstance(risk, dict):
+        safe_risk = dict(risk)
+        if "insufficient_history_assets" in safe_risk:
+            safe_risk["insufficient_history_assets"] = _wrap_untrusted_list(
+                safe_risk["insufficient_history_assets"], max_chars=80
+            )
+        if "notes" in safe_risk:
+            safe_risk["notes"] = _wrap_untrusted_list(safe_risk["notes"], max_chars=200)
+        sanitized["risk"] = safe_risk
+
     movers = sanitized.get("movers_7d")
     if isinstance(movers, list):
         safe_movers: list[Any] = []
         for item in movers:
             if isinstance(item, dict):
                 entry = dict(item)
-                for key, limit in (("asset", 80), ("ticker", 80), ("name", 200)):
+                for key, limit in (("asset", 80), ("ticker", 80), ("name", 200), ("platform", 60)):
                     if isinstance(entry.get(key), str):
                         entry[key] = sanitize_untrusted_text(entry[key], max_chars=limit, wrap=True)
                 safe_movers.append(entry)
@@ -400,12 +496,136 @@ def _sanitize_quant_findings_for_llm(quant_findings: dict[str, Any]) -> dict[str
                 else:
                     safe_top.append(item)
             safe_xray["top_holdings"] = safe_top
+
+        overlap_pairs = safe_xray.get("overlap_pairs")
+        if isinstance(overlap_pairs, list):
+            safe_pairs: list[Any] = []
+            for pair in overlap_pairs:
+                if isinstance(pair, dict):
+                    entry = dict(pair)
+                    for key in ("fund_a", "fund_b"):
+                        if isinstance(entry.get(key), str):
+                            entry[key] = sanitize_untrusted_text(
+                                entry[key], max_chars=120, wrap=True
+                            )
+                    if "shared_holdings" in entry:
+                        entry["shared_holdings"] = _wrap_untrusted_list(
+                            entry["shared_holdings"], max_chars=120
+                        )
+                    safe_pairs.append(entry)
+                else:
+                    safe_pairs.append(pair)
+            safe_xray["overlap_pairs"] = safe_pairs
+
+        for mapping_key in ("sectors", "countries"):
+            raw_map = safe_xray.get(mapping_key)
+            if isinstance(raw_map, dict):
+                safe_xray[mapping_key] = {
+                    sanitize_untrusted_text(str(k), max_chars=120, wrap=False): v
+                    for k, v in raw_map.items()
+                }
         sanitized["lookthrough_xray"] = safe_xray
     return sanitized
 
 
+def _sanitize_tax_rebalance_findings_for_llm(
+    tax_rebalance_findings: dict[str, Any],
+) -> dict[str, Any]:
+    """Wrap broker/instrument labels in tax and rebalance findings as untrusted."""
+    if not tax_rebalance_findings:
+        return {}
+    sanitized = dict(tax_rebalance_findings)
+
+    rebal = sanitized.get("rebalance")
+    if isinstance(rebal, dict):
+        safe_rebal = dict(rebal)
+        for list_key in ("new_cash_allocations", "full_rebalance_trades"):
+            items = safe_rebal.get(list_key)
+            if isinstance(items, list):
+                safe_items: list[Any] = []
+                for item in items:
+                    if isinstance(item, dict):
+                        entry = dict(item)
+                        if isinstance(entry.get("asset_class"), str):
+                            entry["asset_class"] = sanitize_untrusted_text(
+                                entry["asset_class"], max_chars=80, wrap=True
+                            )
+                        if "candidate_assets" in entry:
+                            entry["candidate_assets"] = _wrap_untrusted_list(
+                                entry["candidate_assets"], max_chars=80
+                            )
+                        if isinstance(entry.get("tax_note"), str):
+                            entry["tax_note"] = sanitize_untrusted_text(
+                                entry["tax_note"], max_chars=300, wrap=True
+                            )
+                        safe_items.append(entry)
+                    else:
+                        safe_items.append(item)
+                safe_rebal[list_key] = safe_items
+        sanitized["rebalance"] = safe_rebal
+
+    tax = sanitized.get("tax")
+    if isinstance(tax, dict):
+        safe_tax = dict(tax)
+        if "excluded_unreconciled_assets" in safe_tax:
+            safe_tax["excluded_unreconciled_assets"] = _wrap_untrusted_list(
+                safe_tax["excluded_unreconciled_assets"], max_chars=80
+            )
+        if "warnings" in safe_tax:
+            safe_tax["warnings"] = _wrap_untrusted_list(safe_tax["warnings"], max_chars=300)
+        for bucket_key, cand_keys in (
+            (
+                "india_fy",
+                ("gain_harvest_candidates", "loss_harvest_candidates", "near_long_term_watch"),
+            ),
+            ("eur_bucket", ("loss_harvest_candidates", "near_long_term_watch")),
+        ):
+            bucket = safe_tax.get(bucket_key)
+            if isinstance(bucket, dict):
+                safe_bucket = dict(bucket)
+                for cand_key in cand_keys:
+                    cands = safe_bucket.get(cand_key)
+                    if isinstance(cands, list):
+                        safe_cands: list[Any] = []
+                        for c in cands:
+                            if isinstance(c, dict):
+                                entry = dict(c)
+                                for f_key, lim in (
+                                    ("asset", 80),
+                                    ("ticker", 80),
+                                    ("platform", 60),
+                                    ("rationale", 300),
+                                ):
+                                    if isinstance(entry.get(f_key), str):
+                                        entry[f_key] = sanitize_untrusted_text(
+                                            entry[f_key], max_chars=lim, wrap=True
+                                        )
+                                safe_cands.append(entry)
+                            else:
+                                safe_cands.append(c)
+                        safe_bucket[cand_key] = safe_cands
+                safe_tax[bucket_key] = safe_bucket
+        sanitized["tax"] = safe_tax
+
+    mc = sanitized.get("monte_carlo")
+    if isinstance(mc, list):
+        safe_mc: list[Any] = []
+        for item in mc:
+            if isinstance(item, dict):
+                entry = dict(item)
+                if isinstance(entry.get("goal_name"), str):
+                    entry["goal_name"] = sanitize_untrusted_text(
+                        entry["goal_name"], max_chars=120, wrap=True
+                    )
+                safe_mc.append(entry)
+            else:
+                safe_mc.append(item)
+        sanitized["monte_carlo"] = safe_mc
+    return sanitized
+
+
 def _sanitize_market_findings_for_llm(market_findings: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of market_findings with quote instrument labels wrapped as untrusted."""
+    """Return a copy of market_findings with quote fields wrapped as untrusted."""
     if not market_findings:
         return {}
     sanitized = dict(market_findings)
@@ -415,7 +635,13 @@ def _sanitize_market_findings_for_llm(market_findings: dict[str, Any]) -> dict[s
         for item in quotes:
             if isinstance(item, dict):
                 entry = dict(item)
-                for key, limit in (("asset", 80), ("short_name", 200)):
+                for key, limit in (
+                    ("asset", 80),
+                    ("short_name", 200),
+                    ("sector", 120),
+                    ("exchange", 60),
+                    ("error", 200),
+                ):
                     if isinstance(entry.get(key), str):
                         entry[key] = sanitize_untrusted_text(entry[key], max_chars=limit, wrap=True)
                 safe_quotes.append(entry)
@@ -538,8 +764,10 @@ def build_advisory_brief(
             f"Single-holding concentration: top holding represents {top_weight:.2f}% of portfolio."
         )
     for pair in (quant_findings.get("lookthrough_xray") or {}).get("overlap_pairs") or []:
+        fund_a = sanitize_untrusted_text(str(pair["fund_a"]), max_chars=80, wrap=False)
+        fund_b = sanitize_untrusted_text(str(pair["fund_b"]), max_chars=80, wrap=False)
         risks.append(
-            f"Fund overlap between {pair['fund_a']} and {pair['fund_b']}: "
+            f"Fund overlap between {fund_a} and {fund_b}: "
             f"{float(pair['overlap_pct']):.1f}%."
         )
 
@@ -579,10 +807,6 @@ def build_advisory_brief(
         f"INR {snapshot.tax.india_fy.ltcg_remaining_headroom_inr:.2f} "
         f"of INR {snapshot.tax.india_fy.ltcg_exemption_inr:.2f}."
     )
-    if answer_text.strip():
-        first_line = answer_text.strip().splitlines()[0][:240]
-        if first_line and str(total_disp) not in executive_summary:
-            executive_summary = first_line
 
     return AdvisoryBrief(
         as_of=snapshot.as_of,
@@ -626,29 +850,54 @@ class CriticSynthesizerAgent:
 
         tier: TierName = "fast" if intent == "quick_qa" else "reasoning"
 
+        known_secrets = collect_known_secrets(self._settings, api_key_override)
+
         context_payload = {
             "mode": mode,
             "intent": intent,
             "snapshot_summary": _build_converted_snapshot_summary(snapshot),
             "quant_findings": _sanitize_quant_findings_for_llm(quant_findings),
-            "tax_rebalance_findings": tax_rebalance_findings,
+            "tax_rebalance_findings": _sanitize_tax_rebalance_findings_for_llm(
+                tax_rebalance_findings
+            ),
             "market_findings": _sanitize_market_findings_for_llm(market_findings),
         }
 
         messages: list[dict[str, str]] = []
         for user_turn, assistant_turn in (state.get("history") or [])[-4:]:
-            messages.append({"role": "user", "content": user_turn})
-            messages.append({"role": "assistant", "content": assistant_turn})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": sanitize_untrusted_text(user_turn, max_chars=2000, wrap=False),
+                }
+            )
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": sanitize_untrusted_text(
+                        assistant_turn, max_chars=2000, wrap=False
+                    ),
+                }
+            )
 
+        clean_question = sanitize_untrusted_text(question, max_chars=2000, wrap=False)
+        clean_feedback = (
+            scrub_secrets(
+                sanitize_untrusted_text(revision_feedback, max_chars=1500, wrap=False),
+                *known_secrets,
+            )
+            if revision_feedback
+            else None
+        )
         user_prompt = (
-            f"User Question: {question}\n\n"
+            f"User Question: {clean_question}\n\n"
             f"Verified Quantitative & Portfolio Context (JSON):\n"
             f"{json.dumps(context_payload, indent=2)}\n"
         )
-        if revision_feedback:
+        if clean_feedback:
             user_prompt += (
                 "\nCRITIC REVISION REQUIRED:\n"
-                f"{revision_feedback}\n"
+                f"{clean_feedback}\n"
                 "Regenerate the full response using ONLY exact numbers from the verified JSON "
                 "above, including the snapshot `as_of` date and any incomplete disclosures."
             )
@@ -662,33 +911,34 @@ class CriticSynthesizerAgent:
             provider_override=provider_override,
         )
 
-        answer_text = llm_resp.text.strip()
-        if api_key_override and api_key_override.strip():
-            answer_text = answer_text.replace(api_key_override.strip(), "[REDACTED]")
-
+        raw_answer = llm_resp.text.strip()
+        # Validate BEFORE redacting so echoed secrets are flagged to trigger revision.
         issues = validate_grounding(
-            answer_text=answer_text,
+            answer_text=raw_answer,
             snapshot=snapshot,
             quant_findings=quant_findings,
             tax_rebalance_findings=tax_rebalance_findings,
             market_findings=market_findings,
             api_key_override=api_key_override,
+            known_secrets=known_secrets,
         )
+        answer_text = scrub_secrets(raw_answer, *known_secrets)
+        safe_issues = [scrub_secrets(issue, *known_secrets) for issue in issues]
 
-        if issues and revisions < max_revisions:
+        if safe_issues and revisions < max_revisions:
             return {
                 "draft_answer": answer_text,
-                "critic_issues": issues,
+                "critic_issues": safe_issues,
                 "revisions": revisions + 1,
                 "needs_revision": True,
-                "revision_feedback": " | ".join(issues),
+                "revision_feedback": " | ".join(safe_issues),
                 "input_tokens": llm_resp.input_tokens,
                 "output_tokens": llm_resp.output_tokens,
                 "models_used": [llm_resp.model],
             }
 
         status: Literal["ok", "partial", "error"] = "ok"
-        if issues:
+        if safe_issues:
             status = "partial"
             if snapshot.as_of and snapshot.as_of[:10] not in answer_text:
                 answer_text = f"As of {snapshot.as_of}:\n\n{answer_text}"
@@ -712,9 +962,9 @@ class CriticSynthesizerAgent:
         critic_trace = ToolTrace(
             tool_id="critic_review",
             agent=self.name,
-            status="ok" if not issues else "error",
+            status="ok" if not safe_issues else "error",
             duration_ms=duration_ms,
-            summary=f"revisions={revisions}; issues={len(issues)}",
+            summary=f"revisions={revisions}; issues={len(safe_issues)}",
         )
 
         prior_tools = list(state.get("tools_called") or [])
@@ -743,7 +993,7 @@ class CriticSynthesizerAgent:
         return {
             "draft_answer": answer_text,
             "draft_brief": brief,
-            "critic_issues": issues,
+            "critic_issues": safe_issues,
             "needs_revision": False,
             "revision_feedback": None,
             "tools_called": ["critic_review"],

@@ -183,3 +183,25 @@ def test_cli_handles_oserror_when_snapshot_is_directory_or_unreadable(
     assert code == 2
     err = capsys.readouterr().err
     assert "Error:" in err
+
+
+def test_cli_scrubs_configured_secret_from_error_output(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CLI ask/audit scrubs configured API keys before printing errors to stderr."""
+    secret = "sk-cli-secret-should-redact"
+    monkeypatch.setenv("ANALYST_PROVIDER", "openai")
+    monkeypatch.setenv("ANALYST_OPENAI_API_KEY", secret)
+    monkeypatch.setattr(
+        cli,
+        "run_analysis",
+        lambda **kwargs: (_ for _ in ()).throw(RuntimeError(f"upstream failed with {secret}")),
+    )
+
+    code = cli.main(["ask", "What is my net worth?"])
+    assert code == 1
+    err = capsys.readouterr().err
+    assert secret not in err
+    assert "[REDACTED]" in err
+

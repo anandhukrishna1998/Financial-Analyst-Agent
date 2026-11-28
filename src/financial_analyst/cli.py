@@ -10,13 +10,18 @@ from typing import Literal
 
 import uvicorn
 
-from financial_analyst.agents.critic import build_advisory_brief, convert_eur_to_display
+from financial_analyst.agents.critic import convert_eur_to_display
 from financial_analyst.agents.graph import run_analysis
 from financial_analyst.api.routes import (
-    PortfolioAnalysisResponse,
-    build_full_quant_analysis,
+    _scrub_ask_response,
+    execute_portfolio_audit,
 )
-from financial_analyst.config import ProviderName, Settings
+from financial_analyst.config import (
+    ProviderName,
+    Settings,
+    collect_known_secrets,
+    scrub_secrets,
+)
 from financial_analyst.connectors import build_demo_snapshot, load_snapshot_from_file
 from financial_analyst.llm.router import LLMRouter
 from financial_analyst.schemas.advisory import AdvisoryBrief, AskResponse
@@ -234,6 +239,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     settings = Settings()
+    secrets = collect_known_secrets(settings)
     provider_override: ProviderName | None = args.provider
     router = LLMRouter(settings=settings)
 
@@ -253,50 +259,40 @@ def main(argv: Sequence[str] | None = None) -> int:
                 llm_router=router,
                 settings=settings,
             )
+            response = _scrub_ask_response(response, secrets)
         except Exception as exc:
-            print(f"Error: {exc}", file=sys.stderr)
+            print(f"Error: {scrub_secrets(str(exc), *secrets)}", file=sys.stderr)
             return 1
 
         if args.json:
-            print(response.model_dump_json(indent=2))
+            print(scrub_secrets(response.model_dump_json(indent=2), *secrets))
         else:
-            print(response.answer)
+            print(scrub_secrets(response.answer, *secrets))
         return 0
 
     if args.command == "audit":
-        quant = build_full_quant_analysis(snapshot, settings, add_eur=add_eur)
         try:
-            response = run_analysis(
+            payload = execute_portfolio_audit(
                 snapshot=snapshot,
-                question=(
-                    "Run a comprehensive multi-agent portfolio audit covering risk, "
-                    "rebalancing, tax optimization, and goal progress."
-                ),
-                mode="audit",
-                provider_override=provider_override,
-                add_eur=add_eur,
-                llm_router=router,
                 settings=settings,
+                llm_router=router,
+                add_eur=add_eur,
+                provider_override=provider_override,
             )
         except Exception as exc:
-            print(f"Error: {exc}", file=sys.stderr)
+            print(f"Error: {scrub_secrets(str(exc), *secrets)}", file=sys.stderr)
             return 1
 
-        brief = response.structured_brief or build_advisory_brief(
-            snapshot=snapshot,
-            answer_text=response.answer,
-            quant_findings={"risk": quant.risk.model_dump(mode="json")},
-            tax_rebalance_findings={
-                "rebalance": quant.rebalance.model_dump(mode="json"),
-                "tax": quant.tax.model_dump(mode="json"),
-            },
-            market_findings={},
-        )
         if args.json:
-            payload = PortfolioAnalysisResponse(quant=quant, brief=brief, response=response)
-            print(payload.model_dump_json(indent=2))
+            print(scrub_secrets(payload.model_dump_json(indent=2), *secrets))
         else:
-            print(_format_audit_report(snapshot, quant, brief, response))
+            report = _format_audit_report(
+                snapshot,
+                payload.quant,
+                payload.brief,
+                payload.response,
+            )
+            print(scrub_secrets(report, *secrets))
         return 0
 
     parser.print_help()

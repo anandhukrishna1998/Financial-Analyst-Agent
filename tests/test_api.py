@@ -421,3 +421,34 @@ def test_post_v1_ask_stream_rejects_blank_question_and_unconfigured_llm() -> Non
             json={"question": "What is my net worth?", "snapshot": snapshot_json},
         )
         assert unconf_resp.status_code == 503
+
+
+def test_post_v1_ask_scrubs_server_configured_secret_from_response() -> None:
+    """Server-configured API keys echoed by an LLM are scrubbed before /v1/ask returns."""
+    server_secret = "AIzaServerSecretMustNotEcho999"
+    fake_llm = FakeLLM(
+        [
+            f"As of 2026-11-25, total net worth is 45000.00 EUR. Leak: {server_secret}\n\n"
+            "| Platform | Value (EUR) |\n"
+            "| --- | --- |\n"
+            "| IBKR | 21000.00 |"
+        ]
+    )
+    settings = Settings(provider="fake", google_api_key=server_secret, max_revisions=0)
+    app = create_app(
+        settings=settings,
+        llm_router=LLMRouter(settings=settings, fake_llm=fake_llm),
+        market_tool=_StubMarketTool(),
+        web_tool=_StubWebTool(),
+    )
+    snapshot_json = build_demo_snapshot().model_dump(mode="json")
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/v1/ask",
+            json={"question": "What is my net worth?", "snapshot": snapshot_json},
+        )
+    assert resp.status_code == 200
+    assert server_secret not in resp.text
+    assert "[REDACTED]" in resp.json()["answer"]
+
