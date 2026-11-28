@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-type-test:
+    name: Lint, Typecheck & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --frozen
+
+      - name: Run Ruff lint
+        run: uv run ruff check src tests playground.py financial_agent.py
+
+      - name: Run Mypy strict typecheck
+        run: uv run mypy src tests playground.py
+
+      - name: Run Pytest suite
+        run: uv run pytest -v --tb=short
+
+  docker-smoke:
+    name: Docker Build & Non-Root Smoke
+    runs-on: ubuntu-latest
+    needs: lint-type-test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build container image
+        run: docker build --file Dockerfile --tag financial-analyst:ci .
+
+      - name: Verify non-root user and app factory
+        run: |
+          docker run --rm --entrypoint python financial-analyst:ci -c \
+            "import os; assert os.getuid() == 10001; from financial_analyst.api.app import create_app; app = create_app(); assert '/health' in app.openapi()['paths']; print('container_smoke_ok')"
