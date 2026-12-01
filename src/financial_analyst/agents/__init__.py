@@ -8,6 +8,7 @@ from financial_analyst.agents.critic import (
 )
 from financial_analyst.agents.graph import build_analyst_graph, run_analysis, stream_analysis
 from financial_analyst.agents.specialists import (
+    BullBearThesisAgent,
     MarketMacroAgent,
     PortfolioQuantAgent,
     TaxRebalanceAgent,
@@ -19,6 +20,7 @@ from financial_analyst.agents.state import AnalystState, IntentKind
 
 __all__ = [
     "AnalystState",
+    "BullBearThesisAgent",
     "CriticSynthesizerAgent",
     "IntentKind",
     "MarketMacroAgent",

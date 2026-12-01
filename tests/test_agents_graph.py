@@ -828,4 +828,47 @@ def test_critic_triggers_revision_on_secret_echo_and_wraps_all_untrusted_fields(
     assert "[UNTRUSTED_EXTERNAL_TEXT] VWCE [redacted-instruction]" in pass1_prompt
 
 
+def test_bull_bear_thesis_agent_runs_debate_on_asset_deep_dive() -> None:
+    """Asset deep-dive / bull-bear queries trigger BullBearThesisAgent fast debate + critic."""
+    snapshot = build_demo_snapshot()
+    fake_llm = FakeLLM(
+        [
+            "Bull case: RELIANCE gained 19.57%. Bear case: India FX drag.",
+            (
+                "As of 2026-11-25, RELIANCE (5500.00 EUR, 12.22% weight) shows balanced risk.\n\n"
+                "| Holding | Value (EUR) |\n"
+                "| --- | --- |\n"
+                "| RELIANCE | 5500.00 |"
+            ),
+        ]
+    )
+    router = LLMRouter(settings=Settings(provider="fake"), fake_llm=fake_llm)
+    resp = run_analysis(
+        snapshot=snapshot,
+        question="Give me a bull vs bear thesis on RELIANCE",
+        mode="ask",
+        llm_router=router,
+        market_tool=_mock_market_tool(),
+        web_tool=_mock_web_tool(),
+    )
+
+    assert resp.status == "ok"
+    assert len(fake_llm.calls) == 2
+    assert fake_llm.calls[0]["tier"] == "fast"
+    assert fake_llm.calls[1]["tier"] == "reasoning"
+    agents_ran = {t.agent for t in resp.trace}
+    assert {
+        "PortfolioQuantAgent",
+        "MarketMacroAgent",
+        "BullBearThesisAgent",
+        "CriticSynthesizerAgent",
+    }.issubset(agents_ran)
+    assert {
+        "benchmark_alpha",
+        "stress_scenarios",
+        "bull_bear_thesis",
+    }.issubset(set(resp.tools_called))
+
+
+
 

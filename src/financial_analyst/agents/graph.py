@@ -11,6 +11,7 @@ from langgraph.types import Send
 
 from financial_analyst.agents.critic import CriticSynthesizerAgent
 from financial_analyst.agents.specialists import (
+    BullBearThesisAgent,
     MarketMacroAgent,
     PortfolioQuantAgent,
     TaxRebalanceAgent,
@@ -55,6 +56,7 @@ def build_analyst_graph(
     quant_agent = PortfolioQuantAgent(settings=active_settings)
     tax_rebal_agent = TaxRebalanceAgent()
     market_agent = MarketMacroAgent(market_tool=market_tool, web_tool=web_tool)
+    bull_bear_agent = BullBearThesisAgent(llm_router=router, settings=active_settings)
     critic_agent = CriticSynthesizerAgent(llm_router=router, settings=active_settings)
 
     graph = StateGraph(AnalystState)
@@ -62,6 +64,7 @@ def build_analyst_graph(
     graph.add_node("portfolio_quant", quant_agent.run)
     graph.add_node("tax_rebalance", tax_rebal_agent.run)
     graph.add_node("market_macro", market_agent.run)
+    graph.add_node("bull_bear_thesis", bull_bear_agent.run)
     graph.add_node("critic_synthesizer", critic_agent.run)
 
     graph.add_edge(START, "supervisor")
@@ -70,9 +73,10 @@ def build_analyst_graph(
         _route_from_supervisor,
         ["portfolio_quant", "tax_rebalance", "market_macro", "critic_synthesizer"],
     )
-    graph.add_edge("portfolio_quant", "critic_synthesizer")
-    graph.add_edge("tax_rebalance", "critic_synthesizer")
-    graph.add_edge("market_macro", "critic_synthesizer")
+    graph.add_edge("portfolio_quant", "bull_bear_thesis")
+    graph.add_edge("tax_rebalance", "bull_bear_thesis")
+    graph.add_edge("market_macro", "bull_bear_thesis")
+    graph.add_edge("bull_bear_thesis", "critic_synthesizer")
     graph.add_conditional_edges(
         "critic_synthesizer",
         _route_after_critic,

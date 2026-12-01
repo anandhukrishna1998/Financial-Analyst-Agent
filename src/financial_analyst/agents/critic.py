@@ -136,6 +136,7 @@ def _build_verified_number_set(
     quant_findings: dict[str, Any],
     tax_rebalance_findings: dict[str, Any],
     market_findings: dict[str, Any],
+    bull_bear_findings: dict[str, Any] | None = None,
 ) -> set[float]:
     """Collect all grounded numbers (EUR, display currency, INR, percentages, constants)."""
     numbers: set[float] = set()
@@ -190,6 +191,8 @@ def _build_verified_number_set(
     _collect_numbers_from_obj(quant_findings, numbers, eur_sink=eur_numbers)
     _collect_numbers_from_obj(tax_rebalance_findings, numbers, eur_sink=eur_numbers)
     _collect_numbers_from_obj(market_findings, numbers, eur_sink=eur_numbers)
+    if bull_bear_findings:
+        _collect_numbers_from_obj(bull_bear_findings, numbers, eur_sink=eur_numbers)
 
     # Add display_currency-converted versions of EUR-denominated values only.
     display_ccy = (snapshot.display_currency or "EUR").strip().upper() or "EUR"
@@ -277,6 +280,7 @@ def validate_grounding(
     market_findings: dict[str, Any],
     api_key_override: str | None = None,
     known_secrets: Sequence[str] | None = None,
+    bull_bear_findings: dict[str, Any] | None = None,
 ) -> list[str]:
     """Deterministically validate LLM output for grounding, as_of, completeness, and leaks."""
     issues: list[str] = []
@@ -314,6 +318,7 @@ def validate_grounding(
         quant_findings,
         tax_rebalance_findings,
         market_findings,
+        bull_bear_findings=bull_bear_findings,
     )
     ungrounded: list[str] = []
     for match in _NUM_TOKEN_RE.finditer(scrubbed):
@@ -651,6 +656,39 @@ def _sanitize_market_findings_for_llm(market_findings: dict[str, Any]) -> dict[s
     return sanitized
 
 
+def _sanitize_bull_bear_findings_for_llm(bull_bear_findings: dict[str, Any]) -> dict[str, Any]:
+    """Sanitize Bull vs. Bear thesis cards and debate memo for LLM context."""
+    if not bull_bear_findings:
+        return {}
+    sanitized = dict(bull_bear_findings)
+    cards = sanitized.get("cards")
+    if isinstance(cards, list):
+        safe_cards: list[Any] = []
+        for card in cards:
+            if isinstance(card, dict):
+                entry = dict(card)
+                if isinstance(entry.get("asset"), str):
+                    entry["asset"] = sanitize_untrusted_text(
+                        entry["asset"], max_chars=80, wrap=True
+                    )
+                if isinstance(entry.get("asset_class"), str):
+                    entry["asset_class"] = sanitize_untrusted_text(
+                        entry["asset_class"], max_chars=60, wrap=True
+                    )
+                for case_key in ("bull_case", "bear_case"):
+                    if isinstance(entry.get(case_key), list):
+                        entry[case_key] = _wrap_untrusted_list(entry[case_key], max_chars=240)
+                safe_cards.append(entry)
+            else:
+                safe_cards.append(card)
+        sanitized["cards"] = safe_cards
+    if isinstance(sanitized.get("debate_memo"), str):
+        sanitized["debate_memo"] = sanitize_untrusted_text(
+            sanitized["debate_memo"], max_chars=2000, wrap=False
+        )
+    return sanitized
+
+
 def _default_holdings_table(snapshot: PortfolioSnapshot) -> str:
     """Build a clean Answer.svelte-compliant markdown table of top holdings."""
     _, disp_ccy = convert_eur_to_display(snapshot.overview.total_eur, snapshot)
@@ -847,6 +885,7 @@ class CriticSynthesizerAgent:
         quant_findings = state.get("quant_findings") or {}
         tax_rebalance_findings = state.get("tax_rebalance_findings") or {}
         market_findings = state.get("market_findings") or {}
+        bull_bear_findings = state.get("bull_bear_findings") or {}
 
         tier: TierName = "fast" if intent == "quick_qa" else "reasoning"
 
@@ -861,6 +900,7 @@ class CriticSynthesizerAgent:
                 tax_rebalance_findings
             ),
             "market_findings": _sanitize_market_findings_for_llm(market_findings),
+            "bull_bear_findings": _sanitize_bull_bear_findings_for_llm(bull_bear_findings),
         }
 
         messages: list[dict[str, str]] = []
@@ -921,6 +961,7 @@ class CriticSynthesizerAgent:
             market_findings=market_findings,
             api_key_override=api_key_override,
             known_secrets=known_secrets,
+            bull_bear_findings=bull_bear_findings,
         )
         answer_text = scrub_secrets(raw_answer, *known_secrets)
         safe_issues = [scrub_secrets(issue, *known_secrets) for issue in issues]

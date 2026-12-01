@@ -207,16 +207,10 @@ def test_render_executive_tab_handles_empty_recommendations(
 
     snapshot = build_demo_snapshot()
     data = playground.prepare_dashboard_data(snapshot, add_eur=Decimal("0.00"), seed=42)
+    from dataclasses import replace
+
     empty_brief = data.brief.model_copy(update={"recommendations": []})
-    empty_data = playground.DashboardData(
-        snapshot=data.snapshot,
-        risk=data.risk,
-        movers=data.movers,
-        rebalance=data.rebalance,
-        tax=data.tax,
-        monte_carlo=data.monte_carlo,
-        brief=empty_brief,
-    )
+    empty_data = replace(data, brief=empty_brief)
 
     class _DummyCol:
         def __enter__(self) -> _DummyCol:
@@ -323,4 +317,10 @@ def test_workbench_pairs_role_history_validates_api_url_and_runs_apptest() -> No
     at = AppTest.from_file(playground.__file__).run(timeout=30)
     assert not at.exception
     assert len(at.tabs) == 5
+
+    data = playground.prepare_dashboard_data(snapshot, add_eur=Decimal("1000.00"))
+    assert len(data.benchmarks.comparisons) == 2
+    assert len(data.scenarios) == 4
+    assert "debt" in data.screener.underweight_classes
+
 

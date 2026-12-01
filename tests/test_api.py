@@ -452,3 +452,65 @@ def test_post_v1_ask_scrubs_server_configured_secret_from_response() -> None:
     assert server_secret not in resp.text
     assert "[REDACTED]" in resp.json()["answer"]
 
+
+def test_post_v1_scenarios_run_and_analyze_portfolio_includes_tier1_fields() -> None:
+    """POST /v1/scenarios/run works without LLM creds and /v1/analyze/portfolio emits Tier 1."""
+    snapshot = build_demo_snapshot()
+    snapshot_json = snapshot.model_dump(mode="json")
+
+    unconf = Settings(
+        provider="google",
+        google_api_key=None,
+        groq_api_key=None,
+        openai_api_key=None,
+    )
+    app_no_llm = create_app(
+        settings=unconf,
+        llm_router=LLMRouter(settings=unconf),
+        market_tool=_StubMarketTool(),
+        web_tool=_StubWebTool(),
+    )
+    with TestClient(app_no_llm) as client:
+        scen_resp = client.post(
+            "/v1/scenarios/run",
+            json={
+                "snapshot": snapshot_json,
+                "include_defaults": True,
+                "shock": {
+                    "name": "Shift 50% BTC to debt",
+                    "reallocate_from": "BTC",
+                    "reallocate_to": "debt",
+                    "reallocate_pct": 50.0,
+                },
+            },
+        )
+    assert scen_resp.status_code == 200
+    scen_data = scen_resp.json()
+    assert len(scen_data["results"]) == 5
+
+    fake_llm = FakeLLM(
+        [
+            "As of 2026-11-25, portfolio value is 45000.00 EUR.\n\n"
+            "| Asset Class | Weight (%) |\n"
+            "| --- | --- |\n"
+            "| equity | 68.67 |"
+        ]
+    )
+    app_fake = create_app(
+        settings=Settings(provider="fake"),
+        llm_router=LLMRouter(settings=Settings(provider="fake"), fake_llm=fake_llm),
+        market_tool=_StubMarketTool(),
+        web_tool=_StubWebTool(),
+    )
+    with TestClient(app_fake) as client:
+        audit_resp = client.post(
+            "/v1/analyze/portfolio",
+            json={"snapshot": snapshot_json, "add_eur": "1000.00"},
+        )
+    assert audit_resp.status_code == 200
+    quant = FullQuantAnalysis.model_validate(audit_resp.json()["quant"])
+    assert len(quant.benchmarks.comparisons) == 2
+    assert len(quant.scenarios) == 4
+    assert "debt" in quant.screener.underweight_classes
+
+

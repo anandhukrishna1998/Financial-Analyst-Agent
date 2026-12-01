@@ -39,6 +39,7 @@ class AnalystState(TypedDict, total=False):
     quant_findings: dict[str, Any]
     tax_rebalance_findings: dict[str, Any]
     market_findings: dict[str, Any]
+    bull_bear_findings: dict[str, Any]
 
     tools_called: Annotated[list[str], operator.add]
     trace: Annotated[list[ToolTrace], operator.add]

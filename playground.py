@@ -26,18 +26,26 @@ from financial_analyst.connectors import (
 )
 from financial_analyst.llm.router import FakeLLM, LLMRouter
 from financial_analyst.quant import (
+    analyze_benchmarks,
     analyze_risk,
     analyze_tax_opportunities,
     build_rebalance_plan,
     compute_movers,
+    run_stress_scenario,
+    run_stress_suite,
+    screen_underweight_candidates,
     simulate_goals,
 )
 from financial_analyst.schemas.advisory import AdvisoryBrief, AskRequest, AskResponse
 from financial_analyst.schemas.analysis import (
+    BenchmarkReport,
     MonteCarloResult,
     MoverItem,
     RebalancePlan,
     RiskMetrics,
+    ScenarioResult,
+    ScenarioShock,
+    ScreenerReport,
     TaxHarvestReport,
     TaxLotCandidate,
 )
@@ -56,6 +64,9 @@ class DashboardData:
     rebalance: RebalancePlan
     tax: TaxHarvestReport
     monte_carlo: list[MonteCarloResult]
+    benchmarks: BenchmarkReport
+    scenarios: list[ScenarioResult]
+    screener: ScreenerReport
     brief: AdvisoryBrief
 
 
@@ -85,6 +96,9 @@ def prepare_dashboard_data(
         annual_volatility=risk.annualized_volatility_pct,
         seed=seed,
     )
+    benchmarks = analyze_benchmarks(snapshot, risk_free_rate_pct=risk_free_rate_pct)
+    scenarios = run_stress_suite(snapshot)
+    screener = screen_underweight_candidates(snapshot, rebalance)
     brief = build_advisory_brief(
         snapshot=snapshot,
         answer_text="",
@@ -95,10 +109,13 @@ def prepare_dashboard_data(
                     p.model_dump(mode="json") for p in snapshot.lookthrough.overlap_pairs
                 ]
             },
+            "benchmarks": benchmarks.model_dump(mode="json"),
+            "scenarios": [s.model_dump(mode="json") for s in scenarios],
         },
         tax_rebalance_findings={
             "rebalance": rebalance.model_dump(mode="json"),
             "tax": tax.model_dump(mode="json"),
+            "screener": screener.model_dump(mode="json"),
         },
         market_findings={},
     )
@@ -109,6 +126,9 @@ def prepare_dashboard_data(
         rebalance=rebalance,
         tax=tax,
         monte_carlo=monte_carlo,
+        benchmarks=benchmarks,
+        scenarios=scenarios,
+        screener=screener,
         brief=brief,
     )
 
@@ -528,6 +548,63 @@ def _render_risk_tab(data: DashboardData) -> None:
             "Insufficient price history for: " + ", ".join(risk.insufficient_history_assets)
         )
 
+    if data.benchmarks.comparisons:
+        st.markdown("### Benchmark Excess Returns")
+        bench_rows: list[dict[str, Any]] = []
+        for comp in data.benchmarks.comparisons:
+            for horizon, excess in comp.excess_return_pct.items():
+                bench_rows.append(
+                    {
+                        "Benchmark": comp.benchmark,
+                        "Horizon": horizon,
+                        "Portfolio TWR (%)": comp.period_returns_pct.get(horizon),
+                        "Benchmark TWR (%)": comp.benchmark_returns_pct.get(horizon),
+                        "Excess Return (%)": excess,
+                        "Beta": comp.beta,
+                    }
+                )
+        if bench_rows:
+            st.dataframe(pd.DataFrame(bench_rows), width="stretch", hide_index=True)
+
+    st.markdown("### Stress Tests & Custom What-If Simulator")
+    if data.scenarios:
+        scen_rows = [
+            {
+                "Scenario": s.scenario_name,
+                "Baseline (EUR)": float(s.baseline_total_eur),
+                "Stressed (EUR)": float(s.stressed_total_eur),
+                "Delta (EUR)": float(s.delta_eur),
+                "Delta (%)": s.delta_pct,
+                "Stressed HHI": s.stressed_hhi,
+                "Max Drift (%)": s.stressed_max_drift_pct,
+            }
+            for s in data.scenarios
+        ]
+        st.dataframe(pd.DataFrame(scen_rows), width="stretch", hide_index=True)
+
+    with st.expander("Run Custom What-If Shock"):
+        sc1, sc2, sc3 = st.columns(3)
+        eq_shock = float(sc1.slider("Equity Shock (%)", -50.0, 50.0, -15.0, 5.0))
+        cr_shock = float(sc2.slider("Crypto Shock (%)", -80.0, 80.0, -30.0, 5.0))
+        inr_shock = float(sc3.slider("INR FX Shock (%)", -30.0, 30.0, -5.0, 1.0))
+        custom_res = run_stress_scenario(
+            data.snapshot,
+            ScenarioShock(
+                name="Interactive What-If",
+                equity_shock_pct=eq_shock,
+                crypto_shock_pct=cr_shock,
+                fx_shocks_pct={"INR": inr_shock},
+            ),
+        )
+        r1, r2, r3 = st.columns(3)
+        r1.metric(
+            "Stressed Total",
+            _format_money(custom_res.stressed_total_eur, data.snapshot),
+            f"{custom_res.delta_pct:+.2f}%",
+        )
+        r2.metric("Stressed HHI", f"{custom_res.stressed_hhi:.4f}")
+        r3.metric("Stressed Max Drift", f"{custom_res.stressed_max_drift_pct:.2f}%")
+
 
 def _render_rebalance_tax_tab(data: DashboardData) -> None:
     rebal = data.rebalance
@@ -619,6 +696,24 @@ def _render_rebalance_tax_tab(data: DashboardData) -> None:
 
     for warn in tax.warnings:
         st.warning(warn)
+
+    if data.screener.candidates:
+        st.divider()
+        st.markdown("#### Underweight Asset Class ETF Screener")
+        scr_rows = [
+            {
+                "Symbol": c.symbol,
+                "Name": c.name,
+                "Class": c.asset_class,
+                "Market": c.domicile_market,
+                "Currency": c.currency,
+                "TER (%)": c.ter_pct,
+                "Distribution": c.distribution,
+                "Role": c.role_summary,
+            }
+            for c in data.screener.candidates
+        ]
+        st.dataframe(pd.DataFrame(scr_rows), width="stretch", hide_index=True)
 
 
 def _render_monte_carlo_tab(data: DashboardData) -> None:

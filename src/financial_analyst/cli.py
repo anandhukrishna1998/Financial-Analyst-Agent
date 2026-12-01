@@ -135,6 +135,40 @@ def _format_audit_report(
             )
         lines.append("")
 
+    if quant.benchmarks.comparisons:
+        lines.append("## Quant Summary: Benchmark Comparison")
+        lines.append("| Benchmark | Common Horizons | Excess Returns (%) |")
+        lines.append("| --- | --- | --- |")
+        for comp in quant.benchmarks.comparisons:
+            horizons = ", ".join(comp.excess_return_pct.keys()) or "n/a"
+            excess_vals = ", ".join(
+                f"{k}: {v:+.2f}%" for k, v in comp.excess_return_pct.items()
+            ) or "n/a"
+            lines.append(f"| {comp.benchmark} | {horizons} | {excess_vals} |")
+        lines.append("")
+
+    if quant.scenarios:
+        lines.append("## Quant Summary: Stress Test Scenarios")
+        lines.append("| Scenario | Stressed Total (EUR) | Delta (%) | Stressed HHI |")
+        lines.append("| --- | --- | --- | --- |")
+        for sc in quant.scenarios:
+            lines.append(
+                f"| {sc.scenario_name} | {sc.stressed_total_eur:.2f} | "
+                f"{sc.delta_pct:+.2f} | {sc.stressed_hhi:.4f} |"
+            )
+        lines.append("")
+
+    if quant.screener.candidates:
+        lines.append("## Underweight Asset Class ETF Screener")
+        lines.append("| Symbol | Class | Market | Currency | TER (%) |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for cand in quant.screener.candidates:
+            lines.append(
+                f"| {cand.symbol} | {cand.asset_class} | {cand.domicile_market} | "
+                f"{cand.currency} | {cand.ter_pct:.2f} |"
+            )
+        lines.append("")
+
     if brief.risks or brief.assumptions_and_gaps:
         lines.append("## Risks & Disclosures")
         for risk_item in brief.risks:

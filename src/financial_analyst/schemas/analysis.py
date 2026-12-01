@@ -179,6 +179,99 @@ class MonteCarloResult(BaseModel):
     required_monthly_contribution_80pct: NonNegativeDecimal
 
 
+class ScenarioShock(BaseModel):
+    """Deterministic market, FX, asset, or reallocation what-if shock."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: str
+    description: str = ""
+    equity_shock_pct: FiniteFloat = 0.0
+    crypto_shock_pct: FiniteFloat = 0.0
+    gold_shock_pct: FiniteFloat = 0.0
+    debt_shock_pct: FiniteFloat = 0.0
+    fx_shocks_pct: dict[str, FiniteFloat] = Field(default_factory=dict)
+    asset_shocks_pct: dict[str, FiniteFloat] = Field(default_factory=dict)
+    reallocate_from: str | None = None
+    reallocate_to: str | None = None
+    reallocate_pct: FiniteFloat = Field(default=0.0, ge=0.0, le=100.0)
+
+
+class ScenarioResult(BaseModel):
+    """Before/after portfolio impact of a deterministic what-if stress scenario."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    scenario_name: str
+    description: str = ""
+    baseline_total_eur: NonNegativeDecimal
+    stressed_total_eur: NonNegativeDecimal
+    delta_eur: FiniteDecimal
+    delta_pct: FiniteFloat
+    baseline_hhi: FiniteFloat
+    stressed_hhi: FiniteFloat
+    baseline_top_holding_pct: FiniteFloat
+    stressed_top_holding_pct: FiniteFloat
+    baseline_max_drift_pct: FiniteFloat = 0.0
+    stressed_max_drift_pct: FiniteFloat = 0.0
+    realized_tax_note: str | None = None
+
+
+class BenchmarkComparison(BaseModel):
+    """Portfolio return and factor metrics relative to a benchmark index."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    benchmark: str
+    period_returns_pct: dict[str, FiniteFloat] = Field(default_factory=dict)
+    benchmark_returns_pct: dict[str, FiniteFloat] = Field(default_factory=dict)
+    excess_return_pct: dict[str, FiniteFloat] = Field(default_factory=dict)
+    beta: FiniteFloat | None = None
+    annualized_alpha_pct: FiniteFloat | None = None
+    tracking_error_pct: FiniteFloat | None = None
+    information_ratio: FiniteFloat | None = None
+    upside_capture_pct: FiniteFloat | None = None
+    downside_capture_pct: FiniteFloat | None = None
+
+
+class BenchmarkReport(BaseModel):
+    """Aggregated portfolio comparison against configured benchmarks."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    as_of: str | None = None
+    comparisons: list[BenchmarkComparison] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+class ScreenerCandidate(BaseModel):
+    """Curated ETF/fund candidate for underweight asset classes."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    symbol: str
+    name: str
+    asset_class: str
+    domicile_market: Literal["eu_ucits", "india_nse", "global"]
+    currency: str
+    ter_pct: FiniteFloat
+    distribution: Literal["accumulating", "distributing", "growth"]
+    role_summary: str
+    estimated_allocation_eur: NonNegativeDecimal | None = None
+    live_price: FiniteFloat | None = None
+    day_change_pct: FiniteFloat | None = None
+
+
+class ScreenerReport(BaseModel):
+    """Screening output matching underweight rebalance buckets to liquid ETFs/funds."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    underweight_classes: list[str] = Field(default_factory=list)
+    candidates: list[ScreenerCandidate] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
 class FullQuantAnalysis(BaseModel):
     """Combined deterministic output across all quant engines."""
 
@@ -190,11 +283,16 @@ class FullQuantAnalysis(BaseModel):
     rebalance: RebalancePlan
     tax: TaxHarvestReport
     monte_carlo: list[MonteCarloResult] = Field(default_factory=list)
+    benchmarks: BenchmarkReport = Field(default_factory=BenchmarkReport)
+    scenarios: list[ScenarioResult] = Field(default_factory=list)
+    screener: ScreenerReport = Field(default_factory=ScreenerReport)
     warnings: list[str] = Field(default_factory=list)
     data_gaps: list[str] = Field(default_factory=list)
 
 
 __all__ = [
+    "BenchmarkComparison",
+    "BenchmarkReport",
     "EurTaxPlan",
     "FullQuantAnalysis",
     "IndiaFyTaxPlan",
@@ -204,6 +302,10 @@ __all__ = [
     "RebalancePlan",
     "RebalanceTrade",
     "RiskMetrics",
+    "ScenarioResult",
+    "ScenarioShock",
+    "ScreenerCandidate",
+    "ScreenerReport",
     "TaxHarvestReport",
     "TaxLotCandidate",
 ]

@@ -24,14 +24,22 @@ from financial_analyst.config import (
 from financial_analyst.connectors import MarketDataTool, WebResearchTool
 from financial_analyst.llm.router import LLMRouter
 from financial_analyst.quant import (
+    analyze_benchmarks,
     analyze_risk,
     analyze_tax_opportunities,
     build_rebalance_plan,
     compute_movers,
+    run_stress_scenario,
+    run_stress_suite,
+    screen_underweight_candidates,
     simulate_goals,
 )
 from financial_analyst.schemas.advisory import AdvisoryBrief, AskRequest, AskResponse
-from financial_analyst.schemas.analysis import FullQuantAnalysis
+from financial_analyst.schemas.analysis import (
+    FullQuantAnalysis,
+    ScenarioResult,
+    ScenarioShock,
+)
 from financial_analyst.schemas.portfolio import NonNegativeDecimal, PortfolioSnapshot
 
 logger = logging.getLogger(__name__)
@@ -67,6 +75,25 @@ class PortfolioAnalysisResponse(BaseModel):
     quant: FullQuantAnalysis
     brief: AdvisoryBrief
     response: AskResponse
+
+
+class ScenarioRunRequest(BaseModel):
+    """Read-only deterministic stress/what-if simulation request."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    snapshot: PortfolioSnapshot
+    shock: ScenarioShock | None = None
+    include_defaults: bool = True
+
+
+class ScenarioRunResponse(BaseModel):
+    """Deterministic stress/what-if scenario results."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    as_of: str | None = None
+    results: list[ScenarioResult]
 
 
 @dataclass(slots=True)
@@ -195,6 +222,12 @@ def build_full_quant_analysis(
         annual_volatility=risk.annualized_volatility_pct,
         seed=42,
     )
+    benchmarks = analyze_benchmarks(
+        snapshot,
+        risk_free_rate_pct=settings.risk_free_rate_pct,
+    )
+    scenarios = run_stress_suite(snapshot)
+    screener = screen_underweight_candidates(snapshot, rebalance)
 
     warnings: list[str] = list(tax.warnings)
     data_gaps: list[str] = []
@@ -221,6 +254,9 @@ def build_full_quant_analysis(
         rebalance=rebalance,
         tax=tax,
         monte_carlo=monte_carlo,
+        benchmarks=benchmarks,
+        scenarios=scenarios,
+        screener=screener,
         warnings=warnings,
         data_gaps=data_gaps,
     )
@@ -424,6 +460,15 @@ def build_router() -> APIRouter:
             _raise_sanitized_llm_error(exc, services.settings, x_llm_api_key)
             raise  # unreachable
 
+    @router.post("/v1/scenarios/run", response_model=ScenarioRunResponse)
+    def run_scenarios(payload: ScenarioRunRequest) -> ScenarioRunResponse:
+        results: list[ScenarioResult] = []
+        if payload.include_defaults:
+            results.extend(run_stress_suite(payload.snapshot))
+        if payload.shock is not None:
+            results.append(run_stress_scenario(payload.snapshot, payload.shock))
+        return ScenarioRunResponse(as_of=payload.snapshot.as_of, results=results)
+
     return router
 
 
@@ -432,6 +477,8 @@ __all__ = [
     "AppServices",
     "HealthResponse",
     "PortfolioAnalysisResponse",
+    "ScenarioRunRequest",
+    "ScenarioRunResponse",
     "build_full_quant_analysis",
     "build_router",
     "collect_known_secrets",
