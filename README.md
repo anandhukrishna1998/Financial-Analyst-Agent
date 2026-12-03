@@ -10,13 +10,17 @@ Sangam Bridge / JSON Snapshot (EUR canonical)
         ▼
 ┌──────────────────────────────────────────────────────────┐
 │                 LangGraph Supervisor                     │
-│  Intent routing: quick Q&A | brief | full committee      │
+│  Intent routing: quick Q&A | brief | committee | deepdive│
 └───────┬────────────────────┬───────────────────┬─────────┘
         ▼                    ▼                   ▼
  PortfolioQuantAgent   TaxRebalanceAgent   MarketMacroAgent
  (Risk/VaR/Sharpe/HHI) (Rebalance + India  (yfinance + sanitized
- (7d Movers/MonteCarlo) FY ₹1.25L / EUR)    DuckDuckGo research)
+ (Benchmarks/Scenarios) FY ₹1.25L/Screener) DuckDuckGo research)
         └────────────────────┬───────────────────┘
+                             ▼
+                    BullBearThesisAgent
+             (Thesis cards + fast deep-dive debate)
+                             │
                              ▼
                   CriticSynthesizerAgent
        (Number grounding, currency display, markdown tables,
@@ -56,6 +60,7 @@ Start the API server (`uvicorn --factory financial_analyst.api.app:create_app --
 - `POST /v1/ask` — Run LangGraph portfolio Q&A / brief / audit (`AskRequest` -> `AskResponse`).
 - `POST /v1/ask/stream` — Server-Sent Events (`text/event-stream`) emitting `node_update` progress frames and a final `AskResponse` payload.
 - `POST /v1/analyze/portfolio` — Combined deterministic `FullQuantAnalysis`, `AdvisoryBrief`, and multi-agent `AskResponse`.
+- `POST /v1/scenarios/run` — Run deterministic market/FX stress suites and custom what-if reallocations without requiring LLM credentials.
 
 Optional per-request headers:
 - `X-LLM-Provider`: `google` | `groq` | `openai` | `fake`
@@ -97,5 +102,5 @@ Tabs:
 uv sync --group dev
 uv run pytest -v
 uv run ruff check src tests playground.py financial_agent.py
-uv run mypy src tests
+uv run mypy src tests playground.py
 ```
