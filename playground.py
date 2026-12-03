@@ -22,6 +22,7 @@ from financial_analyst.config import ProviderName, Settings, collect_known_secre
 from financial_analyst.connectors import (
     build_demo_snapshot,
     fetch_snapshot_from_bridge,
+    parse_snapshot_csv,
     parse_snapshot_payload,
 )
 from financial_analyst.llm.router import FakeLLM, LLMRouter
@@ -238,8 +239,12 @@ def _format_money(amount_eur: Decimal, snapshot: PortfolioSnapshot) -> str:
 
 
 def _build_net_worth_figure(snapshot: PortfolioSnapshot) -> go.Figure:
+    _, disp_ccy = convert_eur_to_display(snapshot.overview.total_eur, snapshot)
     rows = [
-        {"date": pt.date, "value_eur": float(pt.value_eur)}
+        {
+            "date": pt.date,
+            "value": float(convert_eur_to_display(pt.value_eur, snapshot)[0]),
+        }
         for pt in snapshot.net_worth_series
     ]
     df = pd.DataFrame(rows)
@@ -250,17 +255,24 @@ def _build_net_worth_figure(snapshot: PortfolioSnapshot) -> go.Figure:
     fig = px.area(
         df,
         x="date",
-        y="value_eur",
-        title="Net Worth Trajectory (EUR)",
-        labels={"date": "Date", "value_eur": "Value (EUR)"},
+        y="value",
+        title=f"Net Worth Trajectory ({disp_ccy})",
+        labels={"date": "Date", "value": f"Value ({disp_ccy})"},
     )
     fig.update_layout(margin={"l": 20, "r": 20, "t": 45, "b": 20})
     return fig
 
 
 def _build_allocation_figure(snapshot: PortfolioSnapshot) -> go.Figure:
+    _, disp_ccy = convert_eur_to_display(snapshot.overview.total_eur, snapshot)
     buckets = snapshot.overview.by_class or snapshot.overview.by_platform
-    rows = [{"name": b.name, "value_eur": float(b.value_eur)} for b in buckets]
+    rows = [
+        {
+            "name": b.name,
+            "value": float(convert_eur_to_display(b.value_eur, snapshot)[0]),
+        }
+        for b in buckets
+    ]
     df = pd.DataFrame(rows)
     if df.empty:
         fig = go.Figure()
@@ -269,9 +281,9 @@ def _build_allocation_figure(snapshot: PortfolioSnapshot) -> go.Figure:
     fig = px.pie(
         df,
         names="name",
-        values="value_eur",
+        values="value",
         hole=0.45,
-        title="Portfolio Allocation by Asset Class (EUR)",
+        title=f"Portfolio Allocation by Asset Class ({disp_ccy})",
     )
     fig.update_layout(margin={"l": 20, "r": 20, "t": 45, "b": 20})
     return fig
@@ -335,34 +347,54 @@ def _build_rebalance_bar_figure(snapshot: PortfolioSnapshot) -> go.Figure:
     return fig
 
 
-def _build_monte_carlo_figure(results: list[MonteCarloResult]) -> go.Figure:
+def _build_monte_carlo_figure(
+    results: list[MonteCarloResult],
+    snapshot: PortfolioSnapshot,
+) -> go.Figure:
     if not results:
         fig = go.Figure()
         fig.update_layout(title="Goal Projections (No Goals Configured)")
         return fig
+    _, disp_ccy = convert_eur_to_display(snapshot.overview.total_eur, snapshot)
     rows: list[dict[str, Any]] = []
     for item in results:
         rows.append(
-            {"goal": item.goal_name, "percentile": "P10 (Conservative)", "eur": float(item.p10_eur)}
+            {
+                "goal": item.goal_name,
+                "percentile": "P10 (Conservative)",
+                "value": float(convert_eur_to_display(item.p10_eur, snapshot)[0]),
+            }
         )
         rows.append(
-            {"goal": item.goal_name, "percentile": "P50 (Median)", "eur": float(item.p50_eur)}
+            {
+                "goal": item.goal_name,
+                "percentile": "P50 (Median)",
+                "value": float(convert_eur_to_display(item.p50_eur, snapshot)[0]),
+            }
         )
         rows.append(
-            {"goal": item.goal_name, "percentile": "P90 (Optimistic)", "eur": float(item.p90_eur)}
+            {
+                "goal": item.goal_name,
+                "percentile": "P90 (Optimistic)",
+                "value": float(convert_eur_to_display(item.p90_eur, snapshot)[0]),
+            }
         )
         rows.append(
-            {"goal": item.goal_name, "percentile": "Target", "eur": float(item.target_eur)}
+            {
+                "goal": item.goal_name,
+                "percentile": "Target",
+                "value": float(convert_eur_to_display(item.target_eur, snapshot)[0]),
+            }
         )
     df = pd.DataFrame(rows)
     fig = px.bar(
         df,
         x="goal",
-        y="eur",
+        y="value",
         color="percentile",
         barmode="group",
-        title="Monte Carlo Terminal Wealth Percentiles vs Target (EUR)",
-        labels={"goal": "Goal", "eur": "Value (EUR)", "percentile": ""},
+        title=f"Monte Carlo Terminal Wealth Percentiles vs Target ({disp_ccy})",
+        labels={"goal": "Goal", "value": f"Value ({disp_ccy})", "percentile": ""},
     )
     fig.update_layout(margin={"l": 20, "r": 20, "t": 45, "b": 20})
     return fig
@@ -448,15 +480,16 @@ def _render_executive_tab(data: DashboardData) -> None:
         st.caption("No committee recommendations available for this snapshot.")
 
     if data.movers:
+        _, disp_ccy = convert_eur_to_display(snap.overview.total_eur, snap)
         st.markdown("### 7-Day Movers")
         mover_rows = [
             {
                 "Asset": m.asset,
                 "Platform": m.platform,
                 "Change (%)": round(m.change_pct, 2),
-                "Change (EUR)": float(m.change_eur),
-                "Start (EUR)": float(m.start_price_eur),
-                "End (EUR)": float(m.end_price_eur),
+                f"Change ({disp_ccy})": float(convert_eur_to_display(m.change_eur, snap)[0]),
+                f"Start ({disp_ccy})": float(convert_eur_to_display(m.start_price_eur, snap)[0]),
+                f"End ({disp_ccy})": float(convert_eur_to_display(m.end_price_eur, snap)[0]),
             }
             for m in data.movers
         ]
@@ -567,13 +600,20 @@ def _render_risk_tab(data: DashboardData) -> None:
             st.dataframe(pd.DataFrame(bench_rows), width="stretch", hide_index=True)
 
     st.markdown("### Stress Tests & Custom What-If Simulator")
+    _, disp_ccy = convert_eur_to_display(data.snapshot.overview.total_eur, data.snapshot)
     if data.scenarios:
         scen_rows = [
             {
                 "Scenario": s.scenario_name,
-                "Baseline (EUR)": float(s.baseline_total_eur),
-                "Stressed (EUR)": float(s.stressed_total_eur),
-                "Delta (EUR)": float(s.delta_eur),
+                f"Baseline ({disp_ccy})": float(
+                    convert_eur_to_display(s.baseline_total_eur, data.snapshot)[0]
+                ),
+                f"Stressed ({disp_ccy})": float(
+                    convert_eur_to_display(s.stressed_total_eur, data.snapshot)[0]
+                ),
+                f"Delta ({disp_ccy})": float(
+                    convert_eur_to_display(s.delta_eur, data.snapshot)[0]
+                ),
                 "Delta (%)": s.delta_pct,
                 "Stressed HHI": s.stressed_hhi,
                 "Max Drift (%)": s.stressed_max_drift_pct,
@@ -613,16 +653,19 @@ def _render_rebalance_tax_tab(data: DashboardData) -> None:
     st.subheader("Rebalance Planner & Jurisdiction-Isolated Tax Optimization")
     st.plotly_chart(_build_rebalance_bar_figure(data.snapshot), width="stretch")
 
+    add_disp, disp_ccy = convert_eur_to_display(rebal.add_eur, data.snapshot)
     col_cash, col_full = st.columns(2)
     with col_cash:
-        st.markdown(f"#### Zero-Sell New Cash Allocation ({rebal.add_eur:.2f} EUR)")
+        st.markdown(f"#### Zero-Sell New Cash Allocation ({add_disp:.2f} {disp_ccy})")
         if rebal.new_cash_allocations:
             st.dataframe(
                 pd.DataFrame(
                     [
                         {
                             "Asset Class": a.asset_class,
-                            "Buy (EUR)": float(a.amount_eur),
+                            f"Buy ({disp_ccy})": float(
+                                convert_eur_to_display(a.amount_eur, data.snapshot)[0]
+                            ),
                             "Candidates": ", ".join(a.candidate_assets),
                         }
                         for a in rebal.new_cash_allocations
@@ -647,7 +690,9 @@ def _render_rebalance_tax_tab(data: DashboardData) -> None:
                             "Action": t.action.upper(),
                             "Current (%)": t.current_pct,
                             "Target (%)": t.target_pct,
-                            "Amount (EUR)": float(t.amount_eur),
+                            f"Amount ({disp_ccy})": float(
+                                convert_eur_to_display(t.amount_eur, data.snapshot)[0]
+                            ),
                             "Tax Note": t.tax_note or "",
                         }
                         for t in rebal.full_rebalance_trades
@@ -722,19 +767,31 @@ def _render_monte_carlo_tab(data: DashboardData) -> None:
         st.info("No financial goals configured in this snapshot.")
         return
 
-    st.plotly_chart(_build_monte_carlo_figure(data.monte_carlo), width="stretch")
+    _, disp_ccy = convert_eur_to_display(data.snapshot.overview.total_eur, data.snapshot)
+    st.plotly_chart(
+        _build_monte_carlo_figure(data.monte_carlo, data.snapshot),
+        width="stretch",
+    )
     rows = [
         {
             "Goal": mc.goal_name,
             "Kind": mc.goal_kind,
-            "Target (EUR)": float(mc.target_eur),
-            "Current (EUR)": float(mc.current_eur),
+            f"Target ({disp_ccy})": float(
+                convert_eur_to_display(mc.target_eur, data.snapshot)[0]
+            ),
+            f"Current ({disp_ccy})": float(
+                convert_eur_to_display(mc.current_eur, data.snapshot)[0]
+            ),
             "Horizon (mo)": mc.horizon_months,
             "Success (%)": mc.success_probability_pct,
-            "P10 (EUR)": float(mc.p10_eur),
-            "P50 (EUR)": float(mc.p50_eur),
-            "P90 (EUR)": float(mc.p90_eur),
-            "80%-Conf Monthly (EUR)": float(mc.required_monthly_contribution_80pct),
+            f"P10 ({disp_ccy})": float(convert_eur_to_display(mc.p10_eur, data.snapshot)[0]),
+            f"P50 ({disp_ccy})": float(convert_eur_to_display(mc.p50_eur, data.snapshot)[0]),
+            f"P90 ({disp_ccy})": float(convert_eur_to_display(mc.p90_eur, data.snapshot)[0]),
+            f"80%-Conf Monthly ({disp_ccy})": float(
+                convert_eur_to_display(
+                    mc.required_monthly_contribution_80pct, data.snapshot
+                )[0]
+            ),
         }
         for mc in data.monte_carlo
     ]
@@ -826,20 +883,26 @@ def _load_sidebar_snapshot() -> PortfolioSnapshot:
     st.sidebar.header("Portfolio Snapshot")
     source_mode = st.sidebar.radio(
         "Snapshot Source",
-        ["Demo Snapshot (EUR 45,000)", "Upload Sangam JSON", "Live Sangam Bridge"],
+        ["Demo Snapshot (EUR 45,000)", "Upload Sangam JSON/CSV", "Live Sangam Bridge"],
         index=0,
     )
 
-    if source_mode == "Upload Sangam JSON":
-        uploaded = st.sidebar.file_uploader("Upload Sangam Snapshot JSON", type=["json"])
+    if source_mode == "Upload Sangam JSON/CSV":
+        uploaded = st.sidebar.file_uploader(
+            "Upload Sangam Snapshot JSON or CSV",
+            type=["json", "csv"],
+        )
         if uploaded is not None:
             try:
-                raw_payload = json.loads(uploaded.getvalue().decode("utf-8"))
+                raw_text = uploaded.getvalue().decode("utf-8")
+                if uploaded.name.lower().endswith(".csv"):
+                    return parse_snapshot_csv(raw_text)
+                raw_payload = json.loads(raw_text)
                 if not isinstance(raw_payload, dict):
                     raise ValueError("Uploaded JSON must be an object.")
                 return parse_snapshot_payload(raw_payload)
             except Exception as exc:
-                st.sidebar.error(f"Invalid snapshot JSON: {exc}")
+                st.sidebar.error(f"Invalid snapshot file: {exc}")
         return build_demo_snapshot()
 
     if source_mode == "Live Sangam Bridge":

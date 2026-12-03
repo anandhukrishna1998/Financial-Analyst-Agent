@@ -53,7 +53,7 @@ def build_analyst_graph(
     )
     router = llm_router or LLMRouter(settings=active_settings)
 
-    quant_agent = PortfolioQuantAgent(settings=active_settings)
+    quant_agent = PortfolioQuantAgent(settings=active_settings, market_tool=market_tool)
     tax_rebal_agent = TaxRebalanceAgent()
     market_agent = MarketMacroAgent(market_tool=market_tool, web_tool=web_tool)
     bull_bear_agent = BullBearThesisAgent(llm_router=router, settings=active_settings)
@@ -116,21 +116,20 @@ def _build_initial_state(
     }
 
 
-def run_analysis(
+def _prepare_execution(
+    *,
     snapshot: PortfolioSnapshot,
     question: str,
-    mode: Literal["ask", "brief", "audit"] = "ask",
-    history: list[tuple[str, str]] | None = None,
-    api_key_override: str | None = None,
-    provider_override: ProviderName | None = None,
-    *,
-    add_eur: Decimal = Decimal("0.00"),
-    llm_router: LLMRouter | None = None,
-    market_tool: MarketDataTool | None = None,
-    web_tool: WebResearchTool | None = None,
-    settings: Settings | None = None,
-) -> AskResponse:
-    """Execute the multi-agent portfolio analysis synchronously and return ``AskResponse``."""
+    mode: Literal["ask", "brief", "audit"],
+    history: list[tuple[str, str]] | None,
+    add_eur: Decimal,
+    api_key_override: str | None,
+    provider_override: ProviderName | None,
+    llm_router: LLMRouter | None,
+    market_tool: MarketDataTool | None,
+    web_tool: WebResearchTool | None,
+    settings: Settings | None,
+) -> tuple[Any, AnalystState]:
     active_settings = settings or (
         llm_router.settings if llm_router is not None else get_settings()
     )
@@ -149,6 +148,37 @@ def run_analysis(
         api_key_override=api_key_override,
         provider_override=provider_override,
         max_revisions=active_settings.max_revisions,
+    )
+    return compiled, initial_state
+
+
+def run_analysis(
+    snapshot: PortfolioSnapshot,
+    question: str,
+    mode: Literal["ask", "brief", "audit"] = "ask",
+    history: list[tuple[str, str]] | None = None,
+    api_key_override: str | None = None,
+    provider_override: ProviderName | None = None,
+    *,
+    add_eur: Decimal = Decimal("0.00"),
+    llm_router: LLMRouter | None = None,
+    market_tool: MarketDataTool | None = None,
+    web_tool: WebResearchTool | None = None,
+    settings: Settings | None = None,
+) -> AskResponse:
+    """Execute the multi-agent portfolio analysis synchronously and return ``AskResponse``."""
+    compiled, initial_state = _prepare_execution(
+        snapshot=snapshot,
+        question=question,
+        mode=mode,
+        history=history,
+        add_eur=add_eur,
+        api_key_override=api_key_override,
+        provider_override=provider_override,
+        llm_router=llm_router,
+        market_tool=market_tool,
+        web_tool=web_tool,
+        settings=settings,
     )
     result = compiled.invoke(initial_state)
     final_response = result.get("final_response")
@@ -181,16 +211,7 @@ async def stream_analysis(
     settings: Settings | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Stream node-level progress events followed by the final ``AskResponse`` payload."""
-    active_settings = settings or (
-        llm_router.settings if llm_router is not None else get_settings()
-    )
-    compiled = build_analyst_graph(
-        llm_router=llm_router,
-        market_tool=market_tool,
-        web_tool=web_tool,
-        settings=active_settings,
-    )
-    initial_state = _build_initial_state(
+    compiled, initial_state = _prepare_execution(
         snapshot=snapshot,
         question=question,
         mode=mode,
@@ -198,7 +219,10 @@ async def stream_analysis(
         add_eur=add_eur,
         api_key_override=api_key_override,
         provider_override=provider_override,
-        max_revisions=active_settings.max_revisions,
+        llm_router=llm_router,
+        market_tool=market_tool,
+        web_tool=web_tool,
+        settings=settings,
     )
 
     final_response: AskResponse | None = None

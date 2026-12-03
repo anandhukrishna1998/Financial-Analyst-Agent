@@ -15,7 +15,7 @@ from financial_analyst.schemas.portfolio import GoalItem, PortfolioSnapshot
 
 _CENT = Decimal("0.01")
 _DEFAULT_VOLATILITY_PCT = 15.0
-_DEFAULT_HORIZON_MONTHS = 120
+_FALLBACK_HORIZON_YEARS: tuple[int, ...] = (10, 20, 30)
 _TARGET_CONFIDENCE_PCT = 80.0
 
 
@@ -29,19 +29,22 @@ def _parse_as_of_date(as_of: str | None) -> date:
     return date.today()
 
 
-def _compute_horizon_months(as_of_date: date, target_date: str | None) -> int:
-    """Compute positive monthly horizon until target_date."""
-    if not target_date:
-        return _DEFAULT_HORIZON_MONTHS
-    try:
-        target_dt = date.fromisoformat(target_date[:10])
-    except ValueError:
-        return _DEFAULT_HORIZON_MONTHS
+def _resolve_horizons_for_goal(as_of_date: date, goal: GoalItem) -> list[tuple[str, int]]:
+    """Return [(label, horizon_months)] using target_date or 10/20/30y fallback horizons."""
+    if goal.target_date:
+        try:
+            target_dt = date.fromisoformat(goal.target_date[:10])
+        except ValueError:
+            pass
+        else:
+            months = (target_dt.year - as_of_date.year) * 12 + (
+                target_dt.month - as_of_date.month
+            )
+            if target_dt.day > as_of_date.day:
+                months += 1
+            return [(goal.name, max(1, months))]
 
-    months = (target_dt.year - as_of_date.year) * 12 + (target_dt.month - as_of_date.month)
-    if target_dt.day > as_of_date.day:
-        months += 1
-    return max(1, months)
+    return [(f"{goal.name} ({years}y)", years * 12) for years in _FALLBACK_HORIZON_YEARS]
 
 
 def _resolve_target_eur(goal: GoalItem) -> Decimal:
@@ -196,8 +199,8 @@ def simulate_goals(
     vol_step = sigma * math.sqrt(dt)
 
     results: list[MonteCarloResult] = []
-    for idx, goal in enumerate(snapshot.goals):
-        horizon_months = _compute_horizon_months(as_of_date, goal.target_date)
+    run_counter = 0
+    for goal in snapshot.goals:
         current_eur = (
             goal.current_eur if goal.current_eur is not None else snapshot.overview.total_eur
         ).quantize(_CENT, rounding=ROUND_HALF_UP)
@@ -208,54 +211,60 @@ def simulate_goals(
         mu_cont = math.log1p(max(mu_annual, -0.9999))
         drift = (mu_cont - 0.5 * sigma * sigma) * dt
 
-        rng = np.random.default_rng(None if seed is None else seed + idx)
-        z_shocks = rng.standard_normal((paths, horizon_months))
-        growth_factors = np.exp(drift + vol_step * z_shocks)
+        for goal_label, horizon_months in _resolve_horizons_for_goal(as_of_date, goal):
+            rng = np.random.default_rng(None if seed is None else seed + run_counter)
+            run_counter += 1
+            z_shocks = rng.standard_normal((paths, horizon_months))
+            growth_factors = np.exp(drift + vol_step * z_shocks)
 
-        terminal, first_reach = _simulate_paths(
-            float(current_eur),
-            float(monthly_contrib),
-            float(target_eur),
-            growth_factors,
-        )
-
-        success_prob = float(np.mean(terminal >= float(target_eur)) * 100.0)
-        p10_raw, p50_raw, p90_raw = (float(x) for x in np.percentile(terminal, [10.0, 50.0, 90.0]))
-        p10_eur = Decimal(f"{max(0.0, p10_raw):.2f}")
-        p50_eur = Decimal(f"{max(0.0, p50_raw):.2f}")
-        p90_eur = Decimal(f"{max(0.0, p90_raw):.2f}")
-
-        if float(current_eur) >= float(target_eur):
-            median_reach_months: int | None = 0
-        else:
-            med_reach = float(np.median(first_reach))
-            median_reach_months = int(round(med_reach)) if med_reach <= horizon_months else None
-
-        required_monthly = _solve_required_monthly_contribution(
-            float(current_eur),
-            float(target_eur),
-            growth_factors,
-        )
-
-        results.append(
-            MonteCarloResult(
-                goal_name=goal.name,
-                goal_kind=goal.kind,
-                target_eur=target_eur,
-                current_eur=current_eur,
-                horizon_months=horizon_months,
-                paths=paths,
-                expected_return_pct=float(goal.expected_return_pct),
-                annual_volatility_pct=vol_pct,
-                monthly_contribution_eur=monthly_contrib,
-                success_probability_pct=round(success_prob, 2),
-                p10_eur=p10_eur,
-                p50_eur=p50_eur,
-                p90_eur=p90_eur,
-                median_reach_months=median_reach_months,
-                required_monthly_contribution_80pct=required_monthly,
+            terminal, first_reach = _simulate_paths(
+                float(current_eur),
+                float(monthly_contrib),
+                float(target_eur),
+                growth_factors,
             )
-        )
+
+            success_prob = float(np.mean(terminal >= float(target_eur)) * 100.0)
+            p10_raw, p50_raw, p90_raw = (
+                float(x) for x in np.percentile(terminal, [10.0, 50.0, 90.0])
+            )
+            p10_eur = Decimal(f"{max(0.0, p10_raw):.2f}")
+            p50_eur = Decimal(f"{max(0.0, p50_raw):.2f}")
+            p90_eur = Decimal(f"{max(0.0, p90_raw):.2f}")
+
+            if float(current_eur) >= float(target_eur):
+                median_reach_months: int | None = 0
+            else:
+                med_reach = float(np.median(first_reach))
+                median_reach_months = (
+                    int(round(med_reach)) if med_reach <= horizon_months else None
+                )
+
+            required_monthly = _solve_required_monthly_contribution(
+                float(current_eur),
+                float(target_eur),
+                growth_factors,
+            )
+
+            results.append(
+                MonteCarloResult(
+                    goal_name=goal_label,
+                    goal_kind=goal.kind,
+                    target_eur=target_eur,
+                    current_eur=current_eur,
+                    horizon_months=horizon_months,
+                    paths=paths,
+                    expected_return_pct=float(goal.expected_return_pct),
+                    annual_volatility_pct=vol_pct,
+                    monthly_contribution_eur=monthly_contrib,
+                    success_probability_pct=round(success_prob, 2),
+                    p10_eur=p10_eur,
+                    p50_eur=p50_eur,
+                    p90_eur=p90_eur,
+                    median_reach_months=median_reach_months,
+                    required_monthly_contribution_80pct=required_monthly,
+                )
+            )
 
     return results
 

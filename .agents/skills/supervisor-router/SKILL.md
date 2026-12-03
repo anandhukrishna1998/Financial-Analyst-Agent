@@ -17,7 +17,7 @@ Source of truth: [`specialists.py`](../../../src/financial_analyst/agents/specia
    - `mode == "audit"` → `full_committee` (`portfolio_quant`, `tax_rebalance`, `market_macro`)
    - `quick_qa` → `[]` (bypass specialists straight to `critic_synthesizer`)
    - `portfolio_health` → `["portfolio_quant"]` (risk, benchmarks, scenarios, look-through)
-   - `rebalance_tax` → `["tax_rebalance"]` (rebalance, India FY/EUR tax, screener)
+   - `rebalance_tax` → `["portfolio_quant", "tax_rebalance"]` (risk, rebalance, India FY/EUR tax, screener)
    - `goal_fire` → `["portfolio_quant", "tax_rebalance"]`
    - `asset_deep_dive` → `["portfolio_quant", "market_macro"]` (also triggers LLM debate in `bull_bear_thesis`)
 2. **Target Extraction (`_extract_target_assets`):** Match up to 3 holdings mentioned in `question` using token-boundary regex (`_matches_token`), or fall back to top 3 holdings by `value_eur`.

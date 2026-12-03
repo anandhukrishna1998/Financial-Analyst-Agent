@@ -74,10 +74,13 @@ def _make_near_lt_candidate(
 def analyze_tax_opportunities(
     snapshot: PortfolioSnapshot,
     min_loss_eur: Decimal = Decimal("100"),
+    min_loss_pct: float = 5.0,
 ) -> TaxHarvestReport:
     """Analyze tax harvesting opportunities while isolating India FY INR and EUR buckets."""
     if not min_loss_eur.is_finite() or min_loss_eur < Decimal("0"):
         raise ValueError("min_loss_eur must be a finite non-negative Decimal")
+    if min_loss_pct < 0.0:
+        raise ValueError("min_loss_pct must be non-negative")
 
     min_loss_q = min_loss_eur.quantize(_CENT)
     warnings: list[str] = []
@@ -139,15 +142,32 @@ def analyze_tax_opportunities(
             )
             continue
 
+        inr_fx = lookup_fx_rate(snapshot.fx, "INR")
+        min_loss_inr = (
+            (min_loss_q / inr_fx.eur).quantize(_CENT)
+            if inr_fx is not None and inr_fx.eur > Decimal("0")
+            else None
+        )
+        loss_pct_native = (
+            float(gain_inr / lot.cost_native * Decimal("100"))
+            if lot.cost_native is not None and lot.cost_native > Decimal("0")
+            else 0.0
+        )
+        meets_india_loss = gain_inr < Decimal("0") and (
+            (min_loss_inr is not None and gain_inr <= -min_loss_inr)
+            or (min_loss_inr is None and gain_eur <= -min_loss_q)
+            or loss_pct_native <= -min_loss_pct
+        )
+
+        # India FY tax status depends strictly on native INR gains/losses, never EUR FX sign.
         if (
             _NEAR_LT_MIN_DAYS <= lot.held_days <= _LONG_TERM_THRESHOLD_DAYS
-            and gain_eur > Decimal("0")
             and gain_inr > Decimal("0")
         ):
             india_watch.append(_make_near_lt_candidate(lot, gain_inr, "India FY"))
-        elif term == "long_term" and gain_eur > Decimal("0") and gain_inr > Decimal("0"):
+        elif term == "long_term" and gain_inr > Decimal("0"):
             india_lt_gain_pool.append((lot, gain_inr))
-        elif gain_eur < Decimal("0") and gain_inr < Decimal("0") and gain_eur <= -min_loss_q:
+        elif meets_india_loss:
             india_losses.append(
                 TaxLotCandidate(
                     platform=lot.platform,
@@ -272,12 +292,20 @@ def analyze_tax_opportunities(
         gain_eur = lot.unrealized_gain_eur.quantize(_CENT)
         gain_native = _resolve_native_gain(lot, snapshot)
 
+        eur_loss_pct = (
+            float(gain_eur / lot.cost_eur * Decimal("100"))
+            if lot.cost_eur > Decimal("0")
+            else 0.0
+        )
+        meets_eur_loss = gain_eur < Decimal("0") and (
+            gain_eur <= -min_loss_q or eur_loss_pct <= -min_loss_pct
+        )
         if (
             _NEAR_LT_MIN_DAYS <= lot.held_days <= _LONG_TERM_THRESHOLD_DAYS
             and gain_eur > Decimal("0")
         ):
             eur_watch.append(_make_near_lt_candidate(lot, gain_native, "EUR"))
-        elif gain_eur < Decimal("0") and gain_eur <= -min_loss_q:
+        elif meets_eur_loss:
             eur_losses.append(
                 TaxLotCandidate(
                     platform=lot.platform,

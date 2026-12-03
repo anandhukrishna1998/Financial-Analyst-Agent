@@ -530,6 +530,47 @@ def _sanitize_quant_findings_for_llm(quant_findings: dict[str, Any]) -> dict[str
                     for k, v in raw_map.items()
                 }
         sanitized["lookthrough_xray"] = safe_xray
+
+    benchmarks = sanitized.get("benchmarks")
+    if isinstance(benchmarks, dict):
+        safe_bench = dict(benchmarks)
+        if "notes" in safe_bench:
+            safe_bench["notes"] = _wrap_untrusted_list(safe_bench["notes"], max_chars=240)
+        comparisons = safe_bench.get("comparisons")
+        if isinstance(comparisons, list):
+            safe_comps: list[Any] = []
+            for comp in comparisons:
+                if isinstance(comp, dict):
+                    entry = dict(comp)
+                    if isinstance(entry.get("benchmark"), str):
+                        entry["benchmark"] = sanitize_untrusted_text(
+                            entry["benchmark"], max_chars=80, wrap=True
+                        )
+                    safe_comps.append(entry)
+                else:
+                    safe_comps.append(comp)
+            safe_bench["comparisons"] = safe_comps
+        sanitized["benchmarks"] = safe_bench
+
+    scenarios = sanitized.get("scenarios")
+    if isinstance(scenarios, list):
+        safe_scenarios: list[Any] = []
+        for sc in scenarios:
+            if isinstance(sc, dict):
+                entry = dict(sc)
+                for key, limit in (
+                    ("scenario_name", 120),
+                    ("description", 240),
+                    ("realized_tax_note", 300),
+                ):
+                    if isinstance(entry.get(key), str):
+                        entry[key] = sanitize_untrusted_text(
+                            entry[key], max_chars=limit, wrap=True
+                        )
+                safe_scenarios.append(entry)
+            else:
+                safe_scenarios.append(sc)
+        sanitized["scenarios"] = safe_scenarios
     return sanitized
 
 
@@ -626,6 +667,37 @@ def _sanitize_tax_rebalance_findings_for_llm(
             else:
                 safe_mc.append(item)
         sanitized["monte_carlo"] = safe_mc
+
+    screener = sanitized.get("screener")
+    if isinstance(screener, dict):
+        safe_scr = dict(screener)
+        if "underweight_classes" in safe_scr:
+            safe_scr["underweight_classes"] = _wrap_untrusted_list(
+                safe_scr["underweight_classes"], max_chars=80
+            )
+        if "notes" in safe_scr:
+            safe_scr["notes"] = _wrap_untrusted_list(safe_scr["notes"], max_chars=240)
+        candidates = safe_scr.get("candidates")
+        if isinstance(candidates, list):
+            safe_cands_list: list[Any] = []
+            for cand in candidates:
+                if isinstance(cand, dict):
+                    entry = dict(cand)
+                    for key, limit in (
+                        ("symbol", 40),
+                        ("name", 160),
+                        ("asset_class", 60),
+                        ("role_summary", 240),
+                    ):
+                        if isinstance(entry.get(key), str):
+                            entry[key] = sanitize_untrusted_text(
+                                entry[key], max_chars=limit, wrap=True
+                            )
+                    safe_cands_list.append(entry)
+                else:
+                    safe_cands_list.append(cand)
+            safe_scr["candidates"] = safe_cands_list
+        sanitized["screener"] = safe_scr
     return sanitized
 
 
@@ -656,6 +728,17 @@ def _sanitize_market_findings_for_llm(market_findings: dict[str, Any]) -> dict[s
     return sanitized
 
 
+def _wrap_pre_framed_or_raw(text: str, *, max_chars: int = 240) -> str:
+    """Wrap string cleanly without breaking already-framed untrusted markers."""
+    trimmed = text.strip()
+    start, end = "[UNTRUSTED_EXTERNAL_TEXT]", "[/UNTRUSTED_EXTERNAL_TEXT]"
+    if trimmed.startswith(start) and trimmed.endswith(end):
+        inner = trimmed[len(start) : -len(end)].strip()
+        if start not in inner and end not in inner:
+            return sanitize_untrusted_text(inner, max_chars=max_chars, wrap=True)
+    return sanitize_untrusted_text(trimmed, max_chars=max_chars, wrap=True)
+
+
 def _sanitize_bull_bear_findings_for_llm(bull_bear_findings: dict[str, Any]) -> dict[str, Any]:
     """Sanitize Bull vs. Bear thesis cards and debate memo for LLM context."""
     if not bull_bear_findings:
@@ -668,16 +751,18 @@ def _sanitize_bull_bear_findings_for_llm(bull_bear_findings: dict[str, Any]) -> 
             if isinstance(card, dict):
                 entry = dict(card)
                 if isinstance(entry.get("asset"), str):
-                    entry["asset"] = sanitize_untrusted_text(
-                        entry["asset"], max_chars=80, wrap=True
-                    )
+                    entry["asset"] = _wrap_pre_framed_or_raw(entry["asset"], max_chars=80)
                 if isinstance(entry.get("asset_class"), str):
-                    entry["asset_class"] = sanitize_untrusted_text(
-                        entry["asset_class"], max_chars=60, wrap=True
+                    entry["asset_class"] = _wrap_pre_framed_or_raw(
+                        entry["asset_class"], max_chars=60
                     )
                 for case_key in ("bull_case", "bear_case"):
-                    if isinstance(entry.get(case_key), list):
-                        entry[case_key] = _wrap_untrusted_list(entry[case_key], max_chars=240)
+                    raw_cases = entry.get(case_key)
+                    if isinstance(raw_cases, list):
+                        entry[case_key] = [
+                            _wrap_pre_framed_or_raw(c, max_chars=240) if isinstance(c, str) else c
+                            for c in raw_cases
+                        ]
                 safe_cards.append(entry)
             else:
                 safe_cards.append(card)

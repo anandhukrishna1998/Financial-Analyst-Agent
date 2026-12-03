@@ -323,4 +323,14 @@ def test_workbench_pairs_role_history_validates_api_url_and_runs_apptest() -> No
     assert len(data.scenarios) == 4
     assert "debt" in data.screener.underweight_classes
 
+    # Non-EUR display_currency converts tables/charts in tabs without modifying canonical quant.
+    inr_snap = snapshot.model_copy(update={"display_currency": "INR"})
+    inr_data = playground.prepare_dashboard_data(inr_snap, add_eur=Decimal("1000.00"))
+    assert inr_data.brief.display_currency == "INR"
+    fig_nw = playground._build_net_worth_figure(inr_snap)
+    assert "INR" in str(fig_nw.layout.title.text)
+    fig_mc = playground._build_monte_carlo_figure(inr_data.monte_carlo, inr_snap)
+    assert "INR" in str(fig_mc.layout.title.text)
+
+
 

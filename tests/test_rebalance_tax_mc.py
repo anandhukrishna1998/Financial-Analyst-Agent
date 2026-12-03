@@ -432,3 +432,59 @@ def test_rebalance_quantizes_fractional_buckets_and_mc_skips_risk_when_no_goals(
     assert simulate_goals(no_goal_snap) == []
 
 
+def test_tax_eur_pct_threshold_india_fx_decoupling_and_mc_10_20_30y_fallback() -> None:
+    """Test -5% EUR threshold, INR gain sign independence, and 10/20/30y MC horizons."""
+    snap = build_demo_snapshot()
+    # Small EUR lot losing -6% (-60 EUR < 100 EUR min) should still qualify via -5% threshold.
+    snap.open_lots.append(
+        OpenLot(
+            platform="ibkr",
+            asset="SMALL_LOSS",
+            ticker="SML",
+            name="Small Loss ETF",
+            kind="etf",
+            opened="2026-08-01",
+            held_days=116,
+            quantity=Decimal("10"),
+            cost_eur=Decimal("1000.00"),
+            current_value_eur=Decimal("940.00"),
+            unrealized_gain_eur=Decimal("-60.00"),
+            cost_native=Decimal("1000.00"),
+            current_value_native=Decimal("940.00"),
+            unrealized_gain_native=Decimal("-60.00"),
+            currency="EUR",
+        )
+    )
+    # India LT lot with +30,000 INR gain despite -150 EUR FX translation drop stays India-eligible.
+    snap.open_lots.append(
+        OpenLot(
+            platform="upstox",
+            asset="FX_DRAG_LT",
+            ticker="FXDLT",
+            name="India FX Drag LT",
+            kind="stock",
+            opened="2025-01-10",
+            held_days=684,
+            quantity=Decimal("50"),
+            cost_eur=Decimal("1500.00"),
+            current_value_eur=Decimal("1350.00"),
+            unrealized_gain_eur=Decimal("-150.00"),
+            cost_native=Decimal("110000.00"),
+            current_value_native=Decimal("190000.00"),
+            unrealized_gain_native=Decimal("80000.00"),
+            currency="INR",
+        )
+    )
+
+    report = analyze_tax_opportunities(snap, min_loss_eur=Decimal("100"), min_loss_pct=5.0)
+    assert "SMALL_LOSS" in {c.asset for c in report.eur_bucket.loss_harvest_candidates}
+    assert "FX_DRAG_LT" in {c.asset for c in report.india_fy.gain_harvest_candidates}
+
+    # Goal without target_date should simulate 10y, 20y, and 30y horizons.
+    multi_snap = build_demo_snapshot()
+    multi_snap.goals = [multi_snap.goals[0].model_copy(update={"target_date": None})]
+    mc_multi = simulate_goals(multi_snap, annual_volatility=15.0, paths=300, seed=42)
+    assert [res.horizon_months for res in mc_multi] == [120, 240, 360]
+
+
+

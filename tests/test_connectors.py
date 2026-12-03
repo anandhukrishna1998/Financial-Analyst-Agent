@@ -17,6 +17,7 @@ from financial_analyst.connectors import (
     build_demo_snapshot,
     fetch_snapshot_from_bridge,
     load_snapshot_from_file,
+    parse_snapshot_csv,
     resolve_yahoo_symbol,
     sanitize_untrusted_text,
 )
@@ -449,4 +450,24 @@ def test_bridge_url_preserves_query_and_market_data_handles_zero_and_unknown_ccy
         fx_rates={"inr": FxRate(eur=Decimal("0.0110"))},
     )
     assert [pt.value_eur for pt in inr_hist] == [Decimal("1.100000"), Decimal("1.210000")]
+
+
+def test_parse_snapshot_csv_and_load_csv_file(tmp_path: Path) -> None:
+    csv_text = (
+        "as_of,display_currency,asset,ticker,name,kind,platform,asset_class,"
+        "quantity,currency,price_eur,value_eur\n"
+        "2026-12-01,EUR,VWCE,VWCE,Vanguard All-World,etf,IBKR,equity,10,EUR,120.00,1200.00\n"
+        "2026-12-01,EUR,BTC,BTC,Bitcoin,crypto,Binance,crypto,0.01,EUR,80000.00,800.00\n"
+    )
+    snap = parse_snapshot_csv(csv_text)
+    assert snap.as_of == "2026-12-01"
+    assert snap.overview.total_eur == Decimal("2000.00")
+    assert len(snap.holdings) == 2
+
+    csv_path = tmp_path / "portfolio.csv"
+    csv_path.write_text(csv_text, encoding="utf-8")
+    loaded = load_snapshot_from_file(csv_path)
+    assert loaded.overview.total_eur == Decimal("2000.00")
+    assert {h.asset for h in loaded.holdings} == {"VWCE", "BTC"}
+
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import math
 from datetime import date, timedelta
@@ -834,12 +836,101 @@ def parse_snapshot_payload(payload: dict[str, Any]) -> PortfolioSnapshot:
     return PortfolioSnapshot.model_validate(data)
 
 
+def parse_snapshot_csv(raw_csv: str) -> PortfolioSnapshot:
+    """Parse a flat Sangam/broker holdings CSV export into a canonical ``PortfolioSnapshot``."""
+    stripped = raw_csv.strip()
+    if not stripped:
+        raise ValueError("Snapshot CSV must not be empty")
+
+    reader = csv.DictReader(io.StringIO(stripped))
+    if not reader.fieldnames:
+        raise ValueError("Snapshot CSV is missing header columns")
+
+    holdings: list[dict[str, Any]] = []
+    as_of_val: str | None = None
+    display_ccy = "EUR"
+
+    for row in reader:
+        norm = {
+            (k or "").strip().lower(): (v or "").strip()
+            for k, v in row.items()
+            if k is not None
+        }
+        if not any(norm.values()):
+            continue
+
+        if as_of_val is None and norm.get("as_of"):
+            as_of_val = norm["as_of"]
+        if norm.get("display_currency"):
+            display_ccy = norm["display_currency"].upper()
+
+        asset = norm.get("asset") or norm.get("ticker") or norm.get("symbol") or ""
+        ticker = norm.get("ticker") or norm.get("symbol") or asset
+        name = norm.get("name") or asset or ticker
+        if not asset:
+            continue
+
+        qty = _safe_decimal(norm.get("quantity"), Decimal("0"))
+        price_eur = _safe_decimal(norm.get("price_eur"), Decimal("0"))
+        raw_val = norm.get("value_eur")
+        value_eur = (
+            _safe_decimal(raw_val)
+            if raw_val
+            else (qty * price_eur).quantize(Decimal("0.01"))
+        )
+
+        platform = norm.get("platform") or "Imported"
+        platform_code = norm.get("platform_code") or platform.lower()
+
+        entry: dict[str, Any] = {
+            "asset": asset,
+            "ticker": ticker,
+            "name": name,
+            "kind": norm.get("kind") or "stock",
+            "platform": platform,
+            "platform_code": platform_code,
+            "asset_class": norm.get("asset_class") or "equity",
+            "quantity": str(qty),
+            "currency": (norm.get("currency") or "EUR").upper(),
+            "price_eur": str(price_eur),
+            "value_eur": str(value_eur),
+            "cost_status": norm.get("cost_status") or "ok",
+            "reconciliation_status": norm.get("reconciliation_status") or "ok",
+        }
+        if norm.get("price_native"):
+            entry["price_native"] = str(_safe_decimal(norm["price_native"]))
+        if norm.get("cost_eur"):
+            entry["cost_eur"] = str(_safe_decimal(norm["cost_eur"]))
+        if norm.get("gain_eur"):
+            entry["gain_eur"] = str(_safe_decimal(norm["gain_eur"]))
+        if norm.get("gain_pct"):
+            try:
+                entry["gain_pct"] = float(norm["gain_pct"])
+            except ValueError:
+                pass
+        if norm.get("isin"):
+            entry["isin"] = norm["isin"]
+        holdings.append(entry)
+
+    if not holdings:
+        raise ValueError("Snapshot CSV contains no valid holding rows")
+
+    payload: dict[str, Any] = {
+        "as_of": as_of_val,
+        "display_currency": display_ccy,
+        "holdings": holdings,
+    }
+    return parse_snapshot_payload(payload)
+
+
 def load_snapshot_from_file(path: Path | str) -> PortfolioSnapshot:
-    """Load and validate a ``PortfolioSnapshot`` from a local JSON file."""
+    """Load and validate a ``PortfolioSnapshot`` from a local JSON or CSV file."""
     file_path = Path(path)
     if not file_path.is_file():
         raise FileNotFoundError(f"Snapshot file not found: {file_path}")
     raw_text = file_path.read_text(encoding="utf-8")
+    if file_path.suffix.lower() == ".csv":
+        return parse_snapshot_csv(raw_text)
     parsed: Any = json.loads(raw_text)
     if not isinstance(parsed, dict):
         raise ValueError("Snapshot JSON must be an object")
@@ -881,5 +972,6 @@ __all__ = [
     "build_demo_snapshot",
     "fetch_snapshot_from_bridge",
     "load_snapshot_from_file",
+    "parse_snapshot_csv",
     "parse_snapshot_payload",
 ]

@@ -29,7 +29,7 @@ from financial_analyst.quant import (
     simulate_goals,
 )
 from financial_analyst.schemas.advisory import ToolTrace
-from financial_analyst.schemas.portfolio import PortfolioSnapshot
+from financial_analyst.schemas.portfolio import Holding, PortfolioSnapshot, PricePoint
 
 _START_MARKER = "[UNTRUSTED_EXTERNAL_TEXT]"
 _END_MARKER = "[/UNTRUSTED_EXTERNAL_TEXT]"
@@ -52,7 +52,7 @@ def _normalize_untrusted_snippet(raw_snippet: str, *, marked_untrusted: bool) ->
 _SPECIALIST_MAP: dict[IntentKind, list[str]] = {
     "quick_qa": [],
     "portfolio_health": ["portfolio_quant"],
-    "rebalance_tax": ["tax_rebalance"],
+    "rebalance_tax": ["portfolio_quant", "tax_rebalance"],
     "goal_fire": ["portfolio_quant", "tax_rebalance"],
     "asset_deep_dive": ["portfolio_quant", "market_macro"],
     "weekly_brief": ["portfolio_quant", "tax_rebalance", "market_macro"],
@@ -171,13 +171,73 @@ def supervisor_node(state: AnalystState) -> dict[str, Any]:
     }
 
 
+def _select_target_holdings(
+    snapshot: PortfolioSnapshot,
+    target_assets: list[str],
+    *,
+    limit: int = 3,
+) -> list[Holding]:
+    """Resolve target asset names to Holding models, falling back to top EUR positions."""
+    by_asset = {h.asset: h for h in snapshot.holdings}
+    selected = [by_asset[a] for a in target_assets if a in by_asset]
+    if selected:
+        return selected[:limit]
+    return sorted(snapshot.holdings, key=lambda h: (-h.value_eur, h.asset))[:limit]
+
+
 class PortfolioQuantAgent:
     """Specialist executing deterministic risk, movers, and look-through X-ray analysis."""
 
     name = "PortfolioQuantAgent"
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        market_tool: MarketDataTool | None = None,
+    ) -> None:
         self._settings = settings or get_settings()
+        self._market_tool = market_tool or MarketDataTool(
+            cache_ttl_seconds=self._settings.cache_ttl_seconds
+        )
+
+    def _collect_missing_history(self, snapshot: PortfolioSnapshot) -> dict[str, list[PricePoint]]:
+        """Fetch fallback Yahoo history for holdings or benchmarks lacking stored series."""
+        extra: dict[str, list[PricePoint]] = {}
+        for holding in snapshot.holdings:
+            if (
+                snapshot.price_history.get(holding.asset)
+                or snapshot.price_history.get(holding.ticker)
+                or holding.asset in extra
+            ):
+                continue
+            symbol = resolve_yahoo_symbol(
+                holding.ticker,
+                holding.platform_code,
+                holding.currency,
+                holding.kind,
+            )
+            if symbol is None:
+                continue
+            pts = self._market_tool.fetch_history(
+                symbol,
+                period="1y",
+                currency=holding.currency,
+                fx_rates=snapshot.fx,
+            )
+            if pts:
+                extra[holding.asset] = pts
+
+        for bench_symbol in snapshot.performance.benchmarks:
+            if snapshot.price_history.get(bench_symbol) or bench_symbol in extra:
+                continue
+            pts = self._market_tool.fetch_history(
+                bench_symbol,
+                period="1y",
+                fx_rates=snapshot.fx,
+            )
+            if pts:
+                extra[bench_symbol] = pts
+        return extra
 
     def run(self, state: AnalystState) -> dict[str, Any]:
         snapshot = state["snapshot"]
@@ -185,7 +245,12 @@ class PortfolioQuantAgent:
         tools_called: list[str] = []
 
         t0 = time.perf_counter()
-        risk = analyze_risk(snapshot, risk_free_rate_pct=self._settings.risk_free_rate_pct)
+        extra_series = self._collect_missing_history(snapshot)
+        risk = analyze_risk(
+            snapshot,
+            extra_series=extra_series or None,
+            risk_free_rate_pct=self._settings.risk_free_rate_pct,
+        )
         movers = compute_movers(snapshot, days=7)
         quant_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         tools_called.append("quant_risk")
@@ -238,6 +303,7 @@ class PortfolioQuantAgent:
         t2 = time.perf_counter()
         benchmarks = analyze_benchmarks(
             snapshot,
+            extra_series=extra_series or None,
             risk_free_rate_pct=self._settings.risk_free_rate_pct,
         )
         bench_ms = round((time.perf_counter() - t2) * 1000.0, 2)
@@ -406,10 +472,7 @@ class MarketMacroAgent:
     def run(self, state: AnalystState) -> dict[str, Any]:
         snapshot = state["snapshot"]
         target_assets = state.get("target_assets") or []
-        by_asset = {h.asset: h for h in snapshot.holdings}
-        selected_holdings = [by_asset[a] for a in target_assets if a in by_asset]
-        if not selected_holdings:
-            selected_holdings = sorted(snapshot.holdings, key=lambda h: (-h.value_eur, h.asset))[:3]
+        selected_holdings = _select_target_holdings(snapshot, target_assets, limit=3)
 
         traces: list[ToolTrace] = []
         tools_called: list[str] = []
@@ -544,10 +607,8 @@ class BullBearThesisAgent:
         tax_rebalance_findings = state.get("tax_rebalance_findings") or {}
         market_findings = state.get("market_findings") or {}
 
-        by_asset = {h.asset: h for h in snapshot.holdings}
-        selected = [by_asset[a] for a in target_assets if a in by_asset]
-        if not selected:
-            selected = sorted(snapshot.holdings, key=lambda h: (-h.value_eur, h.asset))[:3]
+        by_selected = _select_target_holdings(snapshot, target_assets, limit=3)
+        selected = by_selected
 
         quotes_by_asset = {
             q.get("asset"): q
@@ -594,16 +655,17 @@ class BullBearThesisAgent:
                     f"Measured portfolio sizing ({weight_pct:.2f}%) avoids single-asset dominance."
                 )
 
+            safe_class = sanitize_untrusted_text(holding.asset_class, max_chars=60, wrap=False)
             bucket = rebal_buckets.get(holding.asset_class.strip().lower())
             if bucket is not None:
                 if bucket.gap_pct > 5.0:
                     bear_points.append(
-                        f"Asset class '{holding.asset_class}' is overweight by "
+                        f"Asset class '{safe_class}' is overweight by "
                         f"+{bucket.gap_pct:.2f}% vs target."
                     )
                 elif bucket.gap_pct < -2.0:
                     bull_points.append(
-                        f"Asset class '{holding.asset_class}' is underweight "
+                        f"Asset class '{safe_class}' is underweight "
                         f"({bucket.gap_pct:.2f}% vs target), favoring accumulation."
                     )
 
@@ -621,6 +683,14 @@ class BullBearThesisAgent:
                 target_list = bull_points if pe_val <= 20.0 else bear_points
                 target_list.append(f"Market trailing P/E is {pe_val:.2f}.")
 
+            wrapped_bull = [
+                sanitize_untrusted_text(pt, max_chars=240, wrap=True)
+                for pt in (bull_points or ["Core portfolio exposure aligned with mandate."])
+            ]
+            wrapped_bear = [
+                sanitize_untrusted_text(pt, max_chars=240, wrap=True)
+                for pt in (bear_points or ["Subject to broader market/FX volatility."])
+            ]
             cards.append(
                 {
                     "asset": sanitize_untrusted_text(holding.asset, max_chars=80, wrap=True),
@@ -629,8 +699,8 @@ class BullBearThesisAgent:
                     ),
                     "value_eur": str(holding.value_eur),
                     "weight_pct": weight_pct,
-                    "bull_case": bull_points or ["Core portfolio exposure aligned with mandate."],
-                    "bear_case": bear_points or ["Subject to broader market/FX volatility."],
+                    "bull_case": wrapped_bull,
+                    "bear_case": wrapped_bear,
                 }
             )
 

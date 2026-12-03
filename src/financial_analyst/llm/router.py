@@ -167,23 +167,19 @@ class LLMRouter:
             return "fake"
         return self.settings.provider
 
+    _MODEL_SETTINGS_FIELDS: dict[ProviderName, tuple[str, str]] = {
+        "google": ("fast_model", "reasoning_model"),
+        "groq": ("groq_fast_model", "groq_reasoning_model"),
+        "openai": ("openai_fast_model", "openai_reasoning_model"),
+    }
+
     def resolve_model(self, tier: TierName, provider: ProviderName) -> str:
         """Return configured model name for ``(provider, tier)``."""
-        if provider == "google":
-            return self.settings.fast_model if tier == "fast" else self.settings.reasoning_model
-        if provider == "groq":
-            return (
-                self.settings.groq_fast_model
-                if tier == "fast"
-                else self.settings.groq_reasoning_model
-            )
-        if provider == "openai":
-            return (
-                self.settings.openai_fast_model
-                if tier == "fast"
-                else self.settings.openai_reasoning_model
-            )
-        return f"fake-{tier}"
+        pair = self._MODEL_SETTINGS_FIELDS.get(provider)
+        if pair is None:
+            return f"fake-{tier}"
+        attr = pair[0] if tier == "fast" else pair[1]
+        return str(getattr(self.settings, attr))
 
     def is_configured(
         self,
@@ -240,24 +236,21 @@ class LLMRouter:
             )
 
         api_key = self._resolve_api_key(provider, api_key_override)
+        chat_factories: dict[str, tuple[Literal["groq", "openai"], Callable[[], Any]]] = {
+            "groq": ("groq", lambda: groq.Groq),
+            "openai": ("openai", lambda: openai.OpenAI),
+        }
         try:
             if provider == "google":
                 return self._complete_google(
                     model=model, system=system, messages=messages, api_key=api_key
                 )
-            if provider == "groq":
+            chat_spec = chat_factories.get(provider)
+            if chat_spec is not None:
+                chat_name, get_factory = chat_spec
                 return self._complete_chat_api(
-                    provider="groq",
-                    client_factory=groq.Groq,
-                    model=model,
-                    system=system,
-                    messages=messages,
-                    api_key=api_key,
-                )
-            if provider == "openai":
-                return self._complete_chat_api(
-                    provider="openai",
-                    client_factory=openai.OpenAI,
+                    provider=chat_name,
+                    client_factory=get_factory(),
                     model=model,
                     system=system,
                     messages=messages,

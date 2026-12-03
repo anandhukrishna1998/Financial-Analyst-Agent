@@ -21,7 +21,7 @@ from financial_analyst.config import (
     collect_known_secrets,
     scrub_secrets,
 )
-from financial_analyst.connectors import MarketDataTool, WebResearchTool
+from financial_analyst.connectors import MarketDataTool, WebResearchTool, resolve_yahoo_symbol
 from financial_analyst.llm.router import LLMRouter
 from financial_analyst.quant import (
     analyze_benchmarks,
@@ -40,7 +40,11 @@ from financial_analyst.schemas.analysis import (
     ScenarioResult,
     ScenarioShock,
 )
-from financial_analyst.schemas.portfolio import NonNegativeDecimal, PortfolioSnapshot
+from financial_analyst.schemas.portfolio import (
+    NonNegativeDecimal,
+    PortfolioSnapshot,
+    PricePoint,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -211,9 +215,49 @@ def build_full_quant_analysis(
     settings: Settings,
     *,
     add_eur: Decimal = Decimal("0.00"),
+    market_tool: MarketDataTool | None = None,
 ) -> FullQuantAnalysis:
     """Run all deterministic quant engines and aggregate warnings and data gaps."""
-    risk = analyze_risk(snapshot, risk_free_rate_pct=settings.risk_free_rate_pct)
+    extra_series: dict[str, list[PricePoint]] = {}
+    if market_tool is not None:
+        for holding in snapshot.holdings:
+            if (
+                snapshot.price_history.get(holding.asset)
+                or snapshot.price_history.get(holding.ticker)
+                or holding.asset in extra_series
+            ):
+                continue
+            symbol = resolve_yahoo_symbol(
+                holding.ticker,
+                holding.platform_code,
+                holding.currency,
+                holding.kind,
+            )
+            if symbol is not None:
+                pts = market_tool.fetch_history(
+                    symbol,
+                    period="1y",
+                    currency=holding.currency,
+                    fx_rates=snapshot.fx,
+                )
+                if pts:
+                    extra_series[holding.asset] = pts
+        for bench_symbol in snapshot.performance.benchmarks:
+            if snapshot.price_history.get(bench_symbol) or bench_symbol in extra_series:
+                continue
+            pts = market_tool.fetch_history(
+                bench_symbol,
+                period="1y",
+                fx_rates=snapshot.fx,
+            )
+            if pts:
+                extra_series[bench_symbol] = pts
+
+    risk = analyze_risk(
+        snapshot,
+        extra_series=extra_series or None,
+        risk_free_rate_pct=settings.risk_free_rate_pct,
+    )
     movers_7d = compute_movers(snapshot, days=7)
     rebalance = build_rebalance_plan(snapshot, add_eur=add_eur)
     tax = analyze_tax_opportunities(snapshot)
@@ -224,6 +268,7 @@ def build_full_quant_analysis(
     )
     benchmarks = analyze_benchmarks(
         snapshot,
+        extra_series=extra_series or None,
         risk_free_rate_pct=settings.risk_free_rate_pct,
     )
     scenarios = run_stress_suite(snapshot)
@@ -292,7 +337,12 @@ def execute_portfolio_audit(
     provider_override: ProviderName | None = None,
 ) -> PortfolioAnalysisResponse:
     """Run deterministic quant engines plus full-committee LLM audit with secret scrubbing."""
-    quant = build_full_quant_analysis(snapshot, settings, add_eur=add_eur)
+    quant = build_full_quant_analysis(
+        snapshot,
+        settings,
+        add_eur=add_eur,
+        market_tool=market_tool,
+    )
     response = run_analysis(
         snapshot=snapshot,
         question=(
@@ -323,6 +373,20 @@ def execute_portfolio_audit(
     return PortfolioAnalysisResponse(quant=quant, brief=brief, response=safe_response)
 
 
+def _extract_llm_context(
+    request: Request,
+    x_llm_api_key: str | None,
+    x_llm_provider: str | None,
+) -> tuple[AppServices, ProviderName | None, str | None, list[str]]:
+    """Validate and extract service dependencies, provider/key overrides, and secret list."""
+    services = _get_services(request)
+    api_key_override = _normalize_api_key(x_llm_api_key)
+    provider_override = _parse_provider_header(x_llm_provider)
+    _ensure_llm_configured(services.llm_router, provider_override, api_key_override)
+    secrets = collect_known_secrets(services.settings, x_llm_api_key)
+    return services, provider_override, api_key_override, secrets
+
+
 def build_router() -> APIRouter:
     """Create the read-only FastAPI router for health, ask, streaming, and portfolio audit."""
     router = APIRouter()
@@ -346,13 +410,10 @@ def build_router() -> APIRouter:
         x_llm_api_key: str | None = Header(default=None, alias="X-LLM-Api-Key"),
         x_llm_provider: str | None = Header(default=None, alias="X-LLM-Provider"),
     ) -> AskResponse:
-        services = _get_services(request)
         _validate_question(payload.question)
-        api_key_override = _normalize_api_key(x_llm_api_key)
-        provider_override = _parse_provider_header(x_llm_provider)
-        _ensure_llm_configured(services.llm_router, provider_override, api_key_override)
-
-        secrets = collect_known_secrets(services.settings, x_llm_api_key)
+        services, provider_override, api_key_override, secrets = _extract_llm_context(
+            request, x_llm_api_key, x_llm_provider
+        )
         try:
             response = run_analysis(
                 snapshot=payload.snapshot,
@@ -381,12 +442,10 @@ def build_router() -> APIRouter:
         x_llm_api_key: str | None = Header(default=None, alias="X-LLM-Api-Key"),
         x_llm_provider: str | None = Header(default=None, alias="X-LLM-Provider"),
     ) -> StreamingResponse:
-        services = _get_services(request)
         _validate_question(payload.question)
-        api_key_override = _normalize_api_key(x_llm_api_key)
-        provider_override = _parse_provider_header(x_llm_provider)
-        _ensure_llm_configured(services.llm_router, provider_override, api_key_override)
-        secrets = collect_known_secrets(services.settings, x_llm_api_key)
+        services, provider_override, api_key_override, secrets = _extract_llm_context(
+            request, x_llm_api_key, x_llm_provider
+        )
 
         async def _event_stream() -> AsyncIterator[str]:
             try:
@@ -431,10 +490,9 @@ def build_router() -> APIRouter:
         x_llm_api_key: str | None = Header(default=None, alias="X-LLM-Api-Key"),
         x_llm_provider: str | None = Header(default=None, alias="X-LLM-Provider"),
     ) -> PortfolioAnalysisResponse:
-        services = _get_services(request)
-        api_key_override = _normalize_api_key(x_llm_api_key)
-        provider_override = _parse_provider_header(x_llm_provider)
-        _ensure_llm_configured(services.llm_router, provider_override, api_key_override)
+        services, provider_override, api_key_override, _ = _extract_llm_context(
+            request, x_llm_api_key, x_llm_provider
+        )
 
         if isinstance(payload, AnalyzePortfolioRequest):
             snapshot = payload.snapshot
